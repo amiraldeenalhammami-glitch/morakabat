@@ -2,12 +2,20 @@ import React, { useState, useEffect } from 'react';
 import { collection, doc, onSnapshot, updateDoc, setDoc, getDoc, addDoc, deleteDoc, query, where } from 'firebase/firestore';
 import { db } from '../firebase';
 import { useAuth } from '../contexts/AuthContext';
-import { ExamSlot, AppSettings, StudentExamResult, Booking, UserProfile, RoomRange } from '../types';
+import { ExamSlot, AppSettings, StudentExamResult, Booking, UserProfile, RoomRange, SlotRoomsConfig } from '../types';
 import { parseCSVToStudentDistribution } from '../utils/studentDistributionParser';
 import { parseCSVToStudentResults } from '../utils/studentResultsParser';
 import { compileAndPublishSchedule } from '../utils/publicSchedule';
 import { getSlotRooms } from '../utils/roomUtils';
 import { parseCSVToSlots } from '../utils/csvParser';
+import {
+  extractRoomConfig,
+  getEffectiveTzOffset,
+  mergeSlotWithRooms,
+  stripRoomConfigFields,
+  syncSlotSecurityData,
+  toExamStartTimestamp,
+} from '../utils/observerRoomSecurity';
 import { 
   Calendar, 
   Settings, 
@@ -39,7 +47,12 @@ import SecurityConfirmModal from '../components/SecurityConfirmModal';
 
 export default function OfficerDashboard() {
   const { profile } = useAuth();
-  const [slots, setSlots] = useState<ExamSlot[]>([]);
+  const [rawSlots, setRawSlots] = useState<ExamSlot[]>([]);
+  const [roomConfigs, setRoomConfigs] = useState<Record<string, SlotRoomsConfig>>({});
+  const slots = React.useMemo(
+    () => rawSlots.map((s) => mergeSlotWithRooms(s, roomConfigs[s.id])),
+    [rawSlots, roomConfigs]
+  );
   const [settings, setSettings] = useState<AppSettings | null>(null);
   const [loading, setLoading] = useState(true);
   const [activeTab, setActiveTab] = useState<'schedule' | 'settings' | 'exam_slots' | 'preview'>('schedule');
@@ -183,8 +196,18 @@ export default function OfficerDashboard() {
     const unsubscribeSlots = onSnapshot(collection(db, 'exam_slots'), (snapshot) => {
       const activeSlots = snapshot.docs
         .map(d => ({ id: d.id, ...d.data() } as ExamSlot));
-      setSlots(activeSlots);
+      setRawSlots(activeSlots);
       setLoading(false);
+    });
+
+    const unsubscribeRoomConfigs = onSnapshot(collection(db, 'slot_rooms'), (snapshot) => {
+      const map: Record<string, SlotRoomsConfig> = {};
+      snapshot.docs.forEach(d => {
+        map[d.id] = d.data() as SlotRoomsConfig;
+      });
+      setRoomConfigs(map);
+    }, (error) => {
+      console.warn('Could not load slot_rooms:', error);
     });
 
     // Load Bookings for quota checking
@@ -203,6 +226,7 @@ export default function OfficerDashboard() {
     return () => {
       unsubscribeSettings();
       unsubscribeSlots();
+      unsubscribeRoomConfigs();
       unsubscribeBookings();
       unsubscribeUsers();
     };
@@ -583,8 +607,24 @@ export default function OfficerDashboard() {
         current_invigilators: editingSlot?.current_invigilators || 0
       };
 
+      const roomConfig = extractRoomConfig(data);
+      const publicSlotData = stripRoomConfigFields(data);
+      const examStartTs = toExamStartTimestamp(
+        data.exam_date,
+        data.start_time,
+        getEffectiveTzOffset(settings)
+      );
+      if (examStartTs) {
+        (publicSlotData as any).exam_start_at = examStartTs;
+      }
+
+      let targetSlotId = '';
+      let targetSlotBookings: Booking[] = [];
+
       if (editingSlot) {
-        await updateDoc(doc(db, 'exam_slots', editingSlot.id), data);
+        targetSlotId = editingSlot.id;
+        targetSlotBookings = bookings.filter(b => b.slot_id === editingSlot.id);
+        await updateDoc(doc(db, 'exam_slots', editingSlot.id), publicSlotData);
       } else {
         // Check if there is an existing deleted slot with the same course_name and academic_year
         const existingDeletedSlot = slots.find(s => 
@@ -594,8 +634,10 @@ export default function OfficerDashboard() {
         );
 
         if (existingDeletedSlot) {
+          targetSlotId = existingDeletedSlot.id;
           // Found a deleted slot! Restore it and remap bookings
           const slotBookingsToProcess = bookings.filter(b => b.slot_id === existingDeletedSlot.id);
+          const remainingBookings: Booking[] = [];
           
           for (const booking of slotBookingsToProcess) {
             const student = students.find(u => u.uid === booking.student_id);
@@ -619,19 +661,37 @@ export default function OfficerDashboard() {
               if (booking.booked_hours !== newSlotHours) {
                 await updateDoc(doc(db, 'bookings', booking.id), { booked_hours: newSlotHours });
               }
+              remainingBookings.push({ ...booking, booked_hours: newSlotHours });
             }
           }
+          targetSlotBookings = remainingBookings;
 
           await updateDoc(doc(db, 'exam_slots', existingDeletedSlot.id), {
-            ...data,
+            ...publicSlotData,
             isDeleted: false
           });
         } else {
-          await addDoc(collection(db, 'exam_slots'), {
-            ...data,
+          const createdRef = await addDoc(collection(db, 'exam_slots'), {
+            ...publicSlotData,
+            current_invigilators: 0,
             isDeleted: false
           });
+          targetSlotId = createdRef.id;
+          targetSlotBookings = [];
         }
+      }
+
+      try {
+        await syncSlotSecurityData({
+          slotId: targetSlotId,
+          slot: { ...(publicSlotData as any), id: targetSlotId } as ExamSlot,
+          roomConfig,
+          slotBookings: targetSlotBookings,
+          settings,
+          stripLegacyFromExamSlot: true,
+        });
+      } catch (syncErr) {
+        console.error('Failed to sync slot security data:', syncErr);
       }
 
       try {
@@ -756,7 +816,12 @@ export default function OfficerDashboard() {
             }
           }
 
-          await updateDoc(doc(db, 'exam_slots', existingDeletedSlot.id), {
+          const examStartTs = toExamStartTimestamp(
+            s.exam_date,
+            s.start_time,
+            getEffectiveTzOffset(settings)
+          );
+          const restoredPayload: Record<string, any> = {
             course_name: s.course_name,
             academic_year: s.academic_year,
             exam_date: s.exam_date,
@@ -764,10 +829,30 @@ export default function OfficerDashboard() {
             end_time: s.end_time,
             session_type: s.session_type,
             duration_hours: s.duration_hours || 2,
-            isDeleted: false
-          });
+            isDeleted: false,
+          };
+          if (examStartTs) restoredPayload.exam_start_at = examStartTs;
+
+          await updateDoc(doc(db, 'exam_slots', existingDeletedSlot.id), restoredPayload);
+          try {
+            await syncSlotSecurityData({
+              slotId: existingDeletedSlot.id,
+              slot: { ...existingDeletedSlot, ...restoredPayload } as ExamSlot,
+              roomConfig: roomConfigs[existingDeletedSlot.id] || extractRoomConfig(existingDeletedSlot),
+              slotBookings: bookings.filter(b => b.slot_id === existingDeletedSlot.id),
+              settings,
+              stripLegacyFromExamSlot: true,
+            });
+          } catch (syncErr) {
+            console.error('Failed to sync restored slot security data:', syncErr);
+          }
         } else {
-          await addDoc(collection(db, 'exam_slots'), {
+          const examStartTs = toExamStartTimestamp(
+            s.exam_date,
+            s.start_time,
+            getEffectiveTzOffset(settings)
+          );
+          const newSlotPayload: Record<string, any> = {
             course_name: s.course_name,
             academic_year: s.academic_year,
             exam_date: s.exam_date,
@@ -776,26 +861,24 @@ export default function OfficerDashboard() {
             session_type: s.session_type,
             duration_hours: s.duration_hours || 2,
             required_invigilators: 2,
-            observers_per_room: 3,
-            location: '',
             current_invigilators: 0,
-            has_studios: false,
-            studios_from: 1,
-            studios_to: 8,
-            has_lobbies: false,
-            lobbies_from: 1,
-            lobbies_to: 3,
-            has_basements: false,
-            basements_from: 1,
-            basements_to: 3,
-            has_halls: false,
-            halls_from: 1,
-            halls_to: 2,
-            has_expansions: false,
-            expansions_from: 1,
-            expansions_to: 6,
-            isDeleted: false
-          });
+            isDeleted: false,
+          };
+          if (examStartTs) newSlotPayload.exam_start_at = examStartTs;
+
+          const createdRef = await addDoc(collection(db, 'exam_slots'), newSlotPayload);
+          try {
+            await syncSlotSecurityData({
+              slotId: createdRef.id,
+              slot: { ...newSlotPayload, id: createdRef.id } as ExamSlot,
+              roomConfig: extractRoomConfig({ observers_per_room: 3, location: '' }),
+              slotBookings: [],
+              settings,
+              stripLegacyFromExamSlot: true,
+            });
+          } catch (syncErr) {
+            console.error('Failed to sync imported slot security data:', syncErr);
+          }
         }
       }
       try {

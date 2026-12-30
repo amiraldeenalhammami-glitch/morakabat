@@ -2,22 +2,29 @@ import React, { useEffect, useState } from 'react';
 import { collection, onSnapshot, query, getDocs, doc } from 'firebase/firestore';
 import { db } from '../firebase';
 import { useAuth } from '../contexts/AuthContext';
-import { ExamSlot, Booking, UserProfile, AppSettings } from '../types';
+import { ExamSlot, Booking, UserProfile, AppSettings, SlotRoomsConfig } from '../types';
 import { handleFirestoreError, OperationType } from '../utils/errorHandlers';
 import { Users, Calendar, Clock, CheckCircle, ArrowRight, Download, X, Sparkles, ShieldCheck, AlertCircle, UserMinus } from 'lucide-react';
 import { Link } from 'react-router-dom';
 import { usePWA } from '../hooks/usePWA';
 import { getSlotRooms, getObserverRoom } from '../utils/roomUtils';
+import { mergeSlotWithRooms } from '../utils/observerRoomSecurity';
 
 export default function AdminDashboard() {
   const { user, profile } = useAuth();
-  const [slots, setSlots] = useState<ExamSlot[]>([]);
+  const [rawSlots, setRawSlots] = useState<ExamSlot[]>([]);
+  const [roomConfigs, setRoomConfigs] = useState<Record<string, SlotRoomsConfig>>({});
   const [bookings, setBookings] = useState<Booking[]>([]);
   const [students, setStudents] = useState<UserProfile[]>([]);
   const [globalSettings, setGlobalSettings] = useState<AppSettings | null>(null);
   const [loading, setLoading] = useState(true);
   const { canInstall, installApp } = usePWA();
   const [activeReportTab, setActiveReportTab] = useState<'completed' | 'partial' | 'inactive' | null>(null);
+
+  const slots = React.useMemo(
+    () => rawSlots.map(s => mergeSlotWithRooms(s, roomConfigs[s.id])),
+    [rawSlots, roomConfigs]
+  );
 
   useEffect(() => {
     if (!user?.uid) return;
@@ -26,9 +33,19 @@ export default function AdminDashboard() {
       const activeSlots = snapshot.docs
         .map(doc => ({ id: doc.id, ...doc.data() } as ExamSlot))
         .filter(s => !s.isDeleted);
-      setSlots(activeSlots);
+      setRawSlots(activeSlots);
     }, (error) => {
       handleFirestoreError(error, OperationType.GET, 'exam_slots');
+    });
+
+    const unsubscribeRoomConfigs = onSnapshot(collection(db, 'slot_rooms'), (snapshot) => {
+      const map: Record<string, SlotRoomsConfig> = {};
+      snapshot.docs.forEach(d => {
+        map[d.id] = d.data() as SlotRoomsConfig;
+      });
+      setRoomConfigs(map);
+    }, (error) => {
+      console.warn('Could not load slot_rooms:', error);
     });
 
     const unsubscribeBookings = onSnapshot(collection(db, 'bookings'), (snapshot) => {
@@ -57,6 +74,7 @@ export default function AdminDashboard() {
 
     return () => {
       unsubscribeSlots();
+      unsubscribeRoomConfigs();
       unsubscribeBookings();
       unsubscribeStudents();
       unsubscribeSettings();
@@ -514,143 +532,221 @@ export default function AdminDashboard() {
               </div>
             </div>
 
-            {/* Table Content */}
-            <div className="overflow-y-auto p-6 flex-1">
+            {/* Table / Mobile Cards Content */}
+            <div className="overflow-y-auto p-4 md:p-6 flex-1">
               {activeReportTab === 'completed' && (
-                <div className="border border-slate-100 rounded-2xl overflow-hidden">
-                  <table className="min-w-full divide-y divide-slate-100 text-right">
-                    <thead className="bg-slate-50/70">
-                      <tr>
-                        <th className="px-6 py-3 text-xs font-bold text-slate-500 tracking-wider">اسم المراقب</th>
-                        <th className="px-6 py-3 text-xs font-bold text-slate-500 tracking-wider">البريد الإلكتروني</th>
-                        <th className="px-6 py-3 text-xs font-bold text-slate-500 tracking-wider">رقم الهاتف</th>
-                        <th className="px-6 py-3 text-xs font-bold text-slate-500 tracking-wider">المواد المحجوزة</th>
-                        <th className="px-6 py-3 text-xs font-bold text-slate-500 tracking-wider">تاريخ المادة</th>
-                        <th className="px-6 py-3 text-xs font-bold text-slate-500 tracking-wider">موقع القاعة</th>
-                      </tr>
-                    </thead>
-                    <tbody className="bg-white divide-y divide-slate-100">
-                      {fullyCoveredProctors.map(({ profile: p, bookings: pb }) => (
-                        <tr key={p.uid} className="hover:bg-slate-50/40 transition-colors">
-                          <td className="px-6 py-4 whitespace-nowrap text-sm font-bold text-slate-900">{p.name}</td>
-                          <td className="px-6 py-4 whitespace-nowrap text-sm text-slate-500 text-left" dir="ltr">{p.email}</td>
-                          <td className="px-6 py-4 whitespace-nowrap text-sm text-slate-500">{p.phone || '-'}</td>
-                          <td className="px-6 py-4 text-sm text-slate-800">
-                            <div className="space-y-1">
-                              {pb.map(b => (
-                                <div key={b.id} className="font-semibold">{b.course_name}</div>
-                              ))}
-                              {pb.length === 0 && <span className="text-slate-400">لا يوجد مواد</span>}
-                            </div>
-                          </td>
-                          <td className="px-6 py-4 text-sm text-slate-500">
-                            <div className="space-y-1">
-                              {pb.map(b => (
-                                <div key={b.id}>{b.exam_date}</div>
-                              ))}
-                              {pb.length === 0 && <span>-</span>}
-                            </div>
-                          </td>
-                          <td className="px-6 py-4 text-sm text-slate-500">
-                            <div className="space-y-1">
-                              {pb.map(b => {
-                                const slot = slots.find(s => s.id === b.slot_id);
-                                const room = slot ? getBookingRoom(b, slot) : 'القاعة العامة';
-                                return (
-                                  <div key={b.id} className="text-indigo-600 font-bold">{room}</div>
-                                );
-                              })}
-                              {pb.length === 0 && <span>-</span>}
-                            </div>
-                          </td>
-                        </tr>
-                      ))}
-                      {fullyCoveredProctors.length === 0 && (
+                <>
+                  <div className="md:hidden space-y-3">
+                    {fullyCoveredProctors.map(({ profile: p, bookings: pb }) => (
+                      <div key={p.uid} className="bg-slate-50 rounded-2xl p-4 border border-slate-100 space-y-2">
+                        <div className="font-bold text-slate-900 text-sm break-words">{p.name}</div>
+                        <div className="text-xs text-slate-500 break-all" dir="ltr">{p.email}</div>
+                        {p.phone && <div className="text-xs text-slate-600">{p.phone}</div>}
+                        <div className="pt-2 border-t border-slate-200/70 space-y-1.5">
+                          {pb.map(b => {
+                            const slot = slots.find(s => s.id === b.slot_id);
+                            const room = slot ? getBookingRoom(b, slot) : 'القاعة العامة';
+                            return (
+                              <div key={b.id} className="bg-white rounded-xl p-2.5 border border-slate-100 text-xs space-y-1">
+                                <div className="font-bold text-slate-800 break-words">{b.course_name}</div>
+                                <div className="flex flex-wrap justify-between gap-2 text-slate-500">
+                                  <span>{b.exam_date}</span>
+                                  <span className="text-indigo-600 font-bold break-words">{room}</span>
+                                </div>
+                              </div>
+                            );
+                          })}
+                          {pb.length === 0 && <span className="text-xs text-slate-400">لا يوجد مواد</span>}
+                        </div>
+                      </div>
+                    ))}
+                    {fullyCoveredProctors.length === 0 && (
+                      <p className="py-10 text-center text-slate-400 text-sm font-medium">لا يوجد مراقبين مكتملين حتى الآن.</p>
+                    )}
+                  </div>
+                  <div className="hidden md:block border border-slate-100 rounded-2xl overflow-x-auto">
+                    <table className="min-w-full divide-y divide-slate-100 text-right">
+                      <thead className="bg-slate-50/70">
                         <tr>
-                          <td colSpan={6} className="px-6 py-12 text-center text-slate-400 font-medium">لا يوجد مراقبين مكتملين حتى الآن.</td>
+                          <th className="px-6 py-3 text-xs font-bold text-slate-500 tracking-wider">اسم المراقب</th>
+                          <th className="px-6 py-3 text-xs font-bold text-slate-500 tracking-wider">البريد الإلكتروني</th>
+                          <th className="px-6 py-3 text-xs font-bold text-slate-500 tracking-wider">رقم الهاتف</th>
+                          <th className="px-6 py-3 text-xs font-bold text-slate-500 tracking-wider">المواد المحجوزة</th>
+                          <th className="px-6 py-3 text-xs font-bold text-slate-500 tracking-wider">تاريخ المادة</th>
+                          <th className="px-6 py-3 text-xs font-bold text-slate-500 tracking-wider">موقع القاعة</th>
                         </tr>
-                      )}
-                    </tbody>
-                  </table>
-                </div>
-              )}
-
-              {activeReportTab === 'partial' && (
-                <div className="border border-slate-100 rounded-2xl overflow-hidden">
-                  <table className="min-w-full divide-y divide-slate-100 text-right">
-                    <thead className="bg-slate-50/70">
-                      <tr>
-                        <th className="px-6 py-3 text-xs font-bold text-slate-500 tracking-wider">اسم المراقب</th>
-                        <th className="px-6 py-3 text-xs font-bold text-slate-500 tracking-wider">الساعات المطلوبة</th>
-                        <th className="px-6 py-3 text-xs font-bold text-slate-500 tracking-wider">الساعات المحجوزة</th>
-                        <th className="px-6 py-3 text-xs font-bold text-slate-500 tracking-wider">الساعات الناقصة</th>
-                        <th className="px-6 py-3 text-xs font-bold text-slate-500 tracking-wider">المواد المحجوزة الحالية</th>
-                      </tr>
-                    </thead>
-                    <tbody className="bg-white divide-y divide-slate-100">
-                      {partiallyCoveredProctors.map(({ profile: p, bookedHours, remainingHours, bookings: pb }) => {
-                        const required = p.required_hours_mode === 'manual' 
-                          ? (p.required_hours ?? 16) 
-                          : (globalSettings?.default_required_hours ?? 16);
-                        return (
+                      </thead>
+                      <tbody className="bg-white divide-y divide-slate-100">
+                        {fullyCoveredProctors.map(({ profile: p, bookings: pb }) => (
                           <tr key={p.uid} className="hover:bg-slate-50/40 transition-colors">
                             <td className="px-6 py-4 whitespace-nowrap text-sm font-bold text-slate-900">{p.name}</td>
-                            <td className="px-6 py-4 whitespace-nowrap text-sm text-slate-500">{required} ساعة</td>
-                            <td className="px-6 py-4 whitespace-nowrap text-sm text-emerald-600 font-bold">{bookedHours} ساعة</td>
-                            <td className="px-6 py-4 whitespace-nowrap text-sm text-rose-600 font-black">{remainingHours} ساعة ناقصة</td>
-                            <td className="px-6 py-4 text-sm text-slate-600">
-                              <div className="flex flex-wrap gap-1.5 max-w-md">
+                            <td className="px-6 py-4 whitespace-nowrap text-sm text-slate-500 text-left" dir="ltr">{p.email}</td>
+                            <td className="px-6 py-4 whitespace-nowrap text-sm text-slate-500">{p.phone || '-'}</td>
+                            <td className="px-6 py-4 text-sm text-slate-800">
+                              <div className="space-y-1">
                                 {pb.map(b => (
-                                  <span key={b.id} className="inline-block px-2.5 py-1 bg-slate-100 text-slate-700 font-bold text-xs rounded-lg border border-slate-200">
-                                    {b.course_name} ({b.booked_hours}س)
-                                  </span>
+                                  <div key={b.id} className="font-semibold">{b.course_name}</div>
                                 ))}
                                 {pb.length === 0 && <span className="text-slate-400">لا يوجد مواد</span>}
                               </div>
                             </td>
+                            <td className="px-6 py-4 text-sm text-slate-500">
+                              <div className="space-y-1">
+                                {pb.map(b => (
+                                  <div key={b.id}>{b.exam_date}</div>
+                                ))}
+                                {pb.length === 0 && <span>-</span>}
+                              </div>
+                            </td>
+                            <td className="px-6 py-4 text-sm text-slate-500">
+                              <div className="space-y-1">
+                                {pb.map(b => {
+                                  const slot = slots.find(s => s.id === b.slot_id);
+                                  const room = slot ? getBookingRoom(b, slot) : 'القاعة العامة';
+                                  return (
+                                    <div key={b.id} className="text-indigo-600 font-bold">{room}</div>
+                                  );
+                                })}
+                                {pb.length === 0 && <span>-</span>}
+                              </div>
+                            </td>
                           </tr>
-                        );
-                      })}
-                      {partiallyCoveredProctors.length === 0 && (
+                        ))}
+                        {fullyCoveredProctors.length === 0 && (
+                          <tr>
+                            <td colSpan={6} className="px-6 py-12 text-center text-slate-400 font-medium">لا يوجد مراقبين مكتملين حتى الآن.</td>
+                          </tr>
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+                </>
+              )}
+
+              {activeReportTab === 'partial' && (
+                <>
+                  <div className="md:hidden space-y-3">
+                    {partiallyCoveredProctors.map(({ profile: p, bookedHours, remainingHours, bookings: pb }) => {
+                      const required = p.required_hours_mode === 'manual'
+                        ? (p.required_hours ?? 16)
+                        : (globalSettings?.default_required_hours ?? 16);
+                      return (
+                        <div key={p.uid} className="bg-slate-50 rounded-2xl p-4 border border-slate-100 space-y-2.5">
+                          <div className="font-bold text-slate-900 text-sm break-words">{p.name}</div>
+                          <div className="flex flex-wrap gap-2 text-xs">
+                            <span className="bg-white px-2.5 py-1 rounded-lg border border-slate-200 text-slate-600">مطلوب: {required}س</span>
+                            <span className="bg-emerald-50 px-2.5 py-1 rounded-lg border border-emerald-200 text-emerald-700 font-bold">محجوز: {bookedHours}س</span>
+                            <span className="bg-rose-50 px-2.5 py-1 rounded-lg border border-rose-200 text-rose-700 font-bold">ناقص: {remainingHours}س</span>
+                          </div>
+                          <div className="flex flex-wrap gap-1.5 pt-1">
+                            {pb.map(b => (
+                              <span key={b.id} className="inline-block px-2.5 py-1 bg-white text-slate-700 font-bold text-[11px] rounded-lg border border-slate-200 break-words">
+                                {b.course_name} ({b.booked_hours}س)
+                              </span>
+                            ))}
+                            {pb.length === 0 && <span className="text-xs text-slate-400">لا يوجد مواد</span>}
+                          </div>
+                        </div>
+                      );
+                    })}
+                    {partiallyCoveredProctors.length === 0 && (
+                      <p className="py-10 text-center text-slate-400 text-sm font-medium">لا يوجد مراقبين غير مكتملين.</p>
+                    )}
+                  </div>
+                  <div className="hidden md:block border border-slate-100 rounded-2xl overflow-x-auto">
+                    <table className="min-w-full divide-y divide-slate-100 text-right">
+                      <thead className="bg-slate-50/70">
                         <tr>
-                          <td colSpan={5} className="px-6 py-12 text-center text-slate-400 font-medium">لا يوجد مراقبين غير مكتملين.</td>
+                          <th className="px-6 py-3 text-xs font-bold text-slate-500 tracking-wider">اسم المراقب</th>
+                          <th className="px-6 py-3 text-xs font-bold text-slate-500 tracking-wider">الساعات المطلوبة</th>
+                          <th className="px-6 py-3 text-xs font-bold text-slate-500 tracking-wider">الساعات المحجوزة</th>
+                          <th className="px-6 py-3 text-xs font-bold text-slate-500 tracking-wider">الساعات الناقصة</th>
+                          <th className="px-6 py-3 text-xs font-bold text-slate-500 tracking-wider">المواد المحجوزة الحالية</th>
                         </tr>
-                      )}
-                    </tbody>
-                  </table>
-                </div>
+                      </thead>
+                      <tbody className="bg-white divide-y divide-slate-100">
+                        {partiallyCoveredProctors.map(({ profile: p, bookedHours, remainingHours, bookings: pb }) => {
+                          const required = p.required_hours_mode === 'manual'
+                            ? (p.required_hours ?? 16)
+                            : (globalSettings?.default_required_hours ?? 16);
+                          return (
+                            <tr key={p.uid} className="hover:bg-slate-50/40 transition-colors">
+                              <td className="px-6 py-4 whitespace-nowrap text-sm font-bold text-slate-900">{p.name}</td>
+                              <td className="px-6 py-4 whitespace-nowrap text-sm text-slate-500">{required} ساعة</td>
+                              <td className="px-6 py-4 whitespace-nowrap text-sm text-emerald-600 font-bold">{bookedHours} ساعة</td>
+                              <td className="px-6 py-4 whitespace-nowrap text-sm text-rose-600 font-black">{remainingHours} ساعة ناقصة</td>
+                              <td className="px-6 py-4 text-sm text-slate-600">
+                                <div className="flex flex-wrap gap-1.5 max-w-md">
+                                  {pb.map(b => (
+                                    <span key={b.id} className="inline-block px-2.5 py-1 bg-slate-100 text-slate-700 font-bold text-xs rounded-lg border border-slate-200">
+                                      {b.course_name} ({b.booked_hours}س)
+                                    </span>
+                                  ))}
+                                  {pb.length === 0 && <span className="text-slate-400">لا يوجد مواد</span>}
+                                </div>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                        {partiallyCoveredProctors.length === 0 && (
+                          <tr>
+                            <td colSpan={5} className="px-6 py-12 text-center text-slate-400 font-medium">لا يوجد مراقبين غير مكتملين.</td>
+                          </tr>
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+                </>
               )}
 
               {activeReportTab === 'inactive' && (
-                <div className="border border-slate-100 rounded-2xl overflow-hidden">
-                  <table className="min-w-full divide-y divide-slate-100 text-right">
-                    <thead className="bg-slate-50/70">
-                      <tr>
-                        <th className="px-6 py-3 text-xs font-bold text-slate-500 tracking-wider">اسم المراقب</th>
-                        <th className="px-6 py-3 text-xs font-bold text-slate-500 tracking-wider">البريد الإلكتروني</th>
-                        <th className="px-6 py-3 text-xs font-bold text-slate-500 tracking-wider">رقم الهاتف</th>
-                        <th className="px-6 py-3 text-xs font-bold text-slate-500 tracking-wider">القسم/التخصص</th>
-                        <th className="px-6 py-3 text-xs font-bold text-slate-500 tracking-wider">الرقم الجامعي</th>
-                      </tr>
-                    </thead>
-                    <tbody className="bg-white divide-y divide-slate-100">
-                      {inactiveProctors.map((p) => (
-                        <tr key={p.uid} className="hover:bg-slate-50/40 transition-colors">
-                          <td className="px-6 py-4 whitespace-nowrap text-sm font-bold text-slate-900">{p.name}</td>
-                          <td className="px-6 py-4 whitespace-nowrap text-sm text-slate-500 text-left" dir="ltr">{p.email}</td>
-                          <td className="px-6 py-4 whitespace-nowrap text-sm text-slate-500">{p.phone || 'غير محدد'}</td>
-                          <td className="px-6 py-4 whitespace-nowrap text-sm text-slate-500">{p.department || 'غير محدد'}</td>
-                          <td className="px-6 py-4 whitespace-nowrap text-sm text-slate-500">{p.university_id || 'غير محدد'}</td>
-                        </tr>
-                      ))}
-                      {inactiveProctors.length === 0 && (
+                <>
+                  <div className="md:hidden space-y-3">
+                    {inactiveProctors.map((p) => (
+                      <div key={p.uid} className="bg-slate-50 rounded-2xl p-4 border border-slate-100 space-y-1.5 text-xs">
+                        <div className="font-bold text-slate-900 text-sm break-words">{p.name}</div>
+                        <div className="text-slate-500 break-all" dir="ltr">{p.email}</div>
+                        <div className="flex flex-wrap gap-x-4 gap-y-1 text-slate-600 pt-1">
+                          <span>الهاتف: {p.phone || 'غير محدد'}</span>
+                          <span className="break-words">القسم: {p.department || 'غير محدد'}</span>
+                          <span>الرقم الجامعي: {p.university_id || 'غير محدد'}</span>
+                        </div>
+                      </div>
+                    ))}
+                    {inactiveProctors.length === 0 && (
+                      <p className="py-10 text-center text-slate-400 text-sm font-medium">لا يوجد مراقبين غير نشطين.</p>
+                    )}
+                  </div>
+                  <div className="hidden md:block border border-slate-100 rounded-2xl overflow-x-auto">
+                    <table className="min-w-full divide-y divide-slate-100 text-right">
+                      <thead className="bg-slate-50/70">
                         <tr>
-                          <td colSpan={5} className="px-6 py-12 text-center text-slate-400 font-medium">لا يوجد مراقبين غير نشطين.</td>
+                          <th className="px-6 py-3 text-xs font-bold text-slate-500 tracking-wider">اسم المراقب</th>
+                          <th className="px-6 py-3 text-xs font-bold text-slate-500 tracking-wider">البريد الإلكتروني</th>
+                          <th className="px-6 py-3 text-xs font-bold text-slate-500 tracking-wider">رقم الهاتف</th>
+                          <th className="px-6 py-3 text-xs font-bold text-slate-500 tracking-wider">القسم/التخصص</th>
+                          <th className="px-6 py-3 text-xs font-bold text-slate-500 tracking-wider">الرقم الجامعي</th>
                         </tr>
-                      )}
-                    </tbody>
-                  </table>
-                </div>
+                      </thead>
+                      <tbody className="bg-white divide-y divide-slate-100">
+                        {inactiveProctors.map((p) => (
+                          <tr key={p.uid} className="hover:bg-slate-50/40 transition-colors">
+                            <td className="px-6 py-4 whitespace-nowrap text-sm font-bold text-slate-900">{p.name}</td>
+                            <td className="px-6 py-4 whitespace-nowrap text-sm text-slate-500 text-left" dir="ltr">{p.email}</td>
+                            <td className="px-6 py-4 whitespace-nowrap text-sm text-slate-500">{p.phone || 'غير محدد'}</td>
+                            <td className="px-6 py-4 whitespace-nowrap text-sm text-slate-500">{p.department || 'غير محدد'}</td>
+                            <td className="px-6 py-4 whitespace-nowrap text-sm text-slate-500">{p.university_id || 'غير محدد'}</td>
+                          </tr>
+                        ))}
+                        {inactiveProctors.length === 0 && (
+                          <tr>
+                            <td colSpan={5} className="px-6 py-12 text-center text-slate-400 font-medium">لا يوجد مراقبين غير نشطين.</td>
+                          </tr>
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+                </>
               )}
             </div>
 

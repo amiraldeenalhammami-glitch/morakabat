@@ -1,14 +1,23 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useState, useCallback, useMemo } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { collection, onSnapshot, addDoc, query, where, getDocs, deleteDoc, doc, updateDoc } from 'firebase/firestore';
-import { auth, db } from '../firebase';
+import { collection, onSnapshot, addDoc, query, where, deleteDoc, doc, updateDoc, increment } from 'firebase/firestore';
+import { db } from '../firebase';
 import { useAuth } from '../contexts/AuthContext';
 import { ExamSlot, Booking, AppSettings } from '../types';
 import { handleFirestoreError, OperationType } from '../utils/errorHandlers';
-import { Calendar as CalendarIcon, MapPin, Clock, Users, Check, AlertCircle, Loader2, ChevronRight, ChevronLeft, Award, XCircle, Info, CheckCircle2 } from 'lucide-react';
+import { Calendar as CalendarIcon, MapPin, Clock, Users, Check, AlertCircle, Loader2, ChevronRight, ChevronLeft, XCircle, Info, CheckCircle2, Lock } from 'lucide-react';
 import { format, parseISO, differenceInHours, eachDayOfInterval, isSameDay, startOfMonth, endOfMonth, startOfWeek, endOfWeek, addDays, isWithinInterval } from 'date-fns';
 import { ar } from 'date-fns/locale';
-import { getSlotRooms, getObserverRoom } from '../utils/roomUtils';
+import {
+  fetchMyObserverRoom,
+  fetchServerTimeOffsetMs,
+  getEffectiveTzOffset,
+  getEffectiveUnlockHours,
+  getEffectiveVisibilityMode,
+  getObserverRoomWaitMessage,
+  getSlotStartMs,
+  isClientEstimateUnlocked,
+} from '../utils/observerRoomSecurity';
 
 const safeParseISO = (dateStr: string | undefined | null): Date | null => {
   if (!dateStr) return null;
@@ -25,14 +34,17 @@ export default function BookingPage() {
   const { profile } = useAuth();
   const navigate = useNavigate();
   const [slots, setSlots] = useState<ExamSlot[]>([]);
-  const [allBookings, setAllBookings] = useState<Booking[]>([]);
-  const [slotBookings, setSlotBookings] = useState<Record<string, number>>({});
+  const [myBookingsRaw, setMyBookingsRaw] = useState<Booking[]>([]);
+  const [slotStats, setSlotStats] = useState<Record<string, number>>({});
   const [loading, setLoading] = useState(true);
   const [actionLoading, setActionLoading] = useState<string | null>(null);
   const [globalSettings, setGlobalSettings] = useState<AppSettings | null>(null);
   const [selectedDate, setSelectedDate] = useState<Date>(new Date());
   const [currentMonth, setCurrentMonth] = useState<Date>(new Date());
   const [viewMode, setViewMode] = useState<'calendar' | 'years'>('calendar');
+  const [serverOffsetMs, setServerOffsetMs] = useState<number>(0);
+  const [timeTick, setTimeTick] = useState<number>(Date.now());
+  const [myRooms, setMyRooms] = useState<Record<string, { unlocked: boolean; roomName: string | null }>>({});
   const [alertModal, setAlertModal] = useState<{
     isOpen: boolean;
     title: string;
@@ -45,6 +57,38 @@ export default function BookingPage() {
     message: '',
     type: 'info',
   });
+
+  // Sync real server time offset from HTTP Date header (zero Firestore writes)
+  useEffect(() => {
+    let active = true;
+    const syncTime = async () => {
+      const offset = await fetchServerTimeOffsetMs();
+      if (active) setServerOffsetMs(offset);
+    };
+    syncTime();
+
+    const timer = setInterval(() => {
+      setTimeTick(Date.now());
+    }, 15000);
+
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        syncTime();
+        setTimeTick(Date.now());
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibility);
+    window.addEventListener('focus', handleVisibility);
+
+    return () => {
+      active = false;
+      clearInterval(timer);
+      document.removeEventListener('visibilitychange', handleVisibility);
+      window.removeEventListener('focus', handleVisibility);
+    };
+  }, []);
+
+  const serverNowMs = timeTick + serverOffsetMs;
 
   const showAlert = (
     title: string,
@@ -61,11 +105,14 @@ export default function BookingPage() {
     });
   };
 
-  const myBookings = allBookings.filter(b => {
-    if (b.student_id !== profile?.uid) return false;
-    const slot = slots.find(s => s.id === b.slot_id);
-    return !!slot;
-  });
+  const myBookings = useMemo(() => {
+    return myBookingsRaw.filter(b => slots.some(s => s.id === b.slot_id));
+  }, [myBookingsRaw, slots]);
+
+  const getSlotCount = (slot: ExamSlot) => {
+    if (typeof slotStats[slot.id] === 'number') return slotStats[slot.id];
+    return slot.current_invigilators || 0;
+  };
 
   useEffect(() => {
     if (profile && profile.status !== 'active') {
@@ -80,13 +127,6 @@ export default function BookingPage() {
       if (docSnap.exists()) {
         const data = docSnap.data() as AppSettings;
         setGlobalSettings(data);
-        if (data.exam_start) {
-          const start = safeParseISO(data.exam_start);
-          if (start) {
-            setSelectedDate(start);
-            setCurrentMonth(start);
-          }
-        }
       }
     }, (error) => {
       handleFirestoreError(error, OperationType.GET, 'settings/global');
@@ -94,42 +134,131 @@ export default function BookingPage() {
 
     const unsubscribeSlots = onSnapshot(collection(db, 'exam_slots'), (snapshot) => {
       const slotsData = snapshot.docs
-        .map(doc => ({ id: doc.id, ...doc.data() } as ExamSlot))
+        .map(d => ({ id: d.id, ...d.data() } as ExamSlot))
         .filter(s => !s.isDeleted);
       setSlots(slotsData);
     }, (error) => {
       handleFirestoreError(error, OperationType.GET, 'exam_slots');
     });
 
-    const unsubscribeBookings = onSnapshot(collection(db, 'bookings'), (snapshot) => {
-      const bookingsData = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as Booking));
-      setAllBookings(bookingsData);
-      
-      // Calculate total bookings per slot
-      const counts: Record<string, number> = {};
-      bookingsData.forEach(b => {
-        counts[b.slot_id] = (counts[b.slot_id] || 0) + 1;
-      });
-      setSlotBookings(counts);
+    // Listen ONLY to the observer's own bookings (peer bookings are server-blocked for privacy & integrity)
+    const myBookingsQuery = query(collection(db, 'bookings'), where('student_id', '==', profile.uid));
+    const unsubscribeMyBookings = onSnapshot(myBookingsQuery, (snapshot) => {
+      const bookingsData = snapshot.docs.map(d => ({ id: d.id, ...d.data() } as Booking));
+      setMyBookingsRaw(bookingsData);
       setLoading(false);
     }, (error) => {
       handleFirestoreError(error, OperationType.GET, 'bookings');
     });
 
+    // Read public numeric occupancy counts only (no names, emails, or room data)
+    const unsubscribeStats = onSnapshot(collection(db, 'slot_stats'), (snapshot) => {
+      const counts: Record<string, number> = {};
+      snapshot.docs.forEach(d => {
+        const data = d.data();
+        if (typeof data?.count === 'number') {
+          counts[d.id] = data.count;
+        }
+      });
+      setSlotStats(counts);
+    }, (error) => {
+      console.warn('Could not load slot_stats:', error);
+    });
+
     return () => {
       unsubscribeSettings();
       unsubscribeSlots();
-      unsubscribeBookings();
+      unsubscribeMyBookings();
+      unsubscribeStats();
     };
   }, [profile?.uid]);
 
+  // Set initial calendar date to exam_start once
+  const [initializedExamStart, setInitializedExamStart] = useState(false);
+  useEffect(() => {
+    if (!initializedExamStart && globalSettings?.exam_start) {
+      const start = safeParseISO(globalSettings.exam_start);
+      if (start) {
+        setSelectedDate(start);
+        setCurrentMonth(start);
+        setInitializedExamStart(true);
+      }
+    }
+  }, [globalSettings?.exam_start, initializedExamStart]);
+
+  const visibilityMode = getEffectiveVisibilityMode(globalSettings);
+  const unlockHours = getEffectiveUnlockHours(globalSettings);
+  const tzOffset = getEffectiveTzOffset(globalSettings);
+  const waitMessage = getObserverRoomWaitMessage(visibilityMode, unlockHours);
+
+  // Signature of booked slot times so admin date/time edits instantly re-lock/re-evaluate rooms
+  const bookedSlotsTimingSignature = useMemo(() => {
+    return myBookings
+      .map(b => {
+        const s = slots.find(sl => sl.id === b.slot_id);
+        const startMs = getSlotStartMs(s, tzOffset);
+        return `${b.slot_id}:${s?.exam_date || ''}:${s?.start_time || ''}:${startMs ?? 'none'}`;
+      })
+      .join('|');
+  }, [myBookings, slots, tzOffset]);
+
+  const refreshMyRooms = useCallback(async () => {
+    if (!profile?.uid || !globalSettings) return;
+    if (myBookings.length === 0) {
+      setMyRooms({});
+      return;
+    }
+
+    const nextEntries: Record<string, { unlocked: boolean; roomName: string | null }> = {};
+    await Promise.all(
+      myBookings.map(async (b) => {
+        const slot = slots.find(s => s.id === b.slot_id);
+        if (!slot || !isClientEstimateUnlocked(slot, globalSettings, serverNowMs)) {
+          nextEntries[b.slot_id] = { unlocked: false, roomName: null };
+          return;
+        }
+        const res = await fetchMyObserverRoom(slot.id, profile.uid);
+        nextEntries[b.slot_id] = res;
+      })
+    );
+    setMyRooms(nextEntries);
+  }, [profile?.uid, globalSettings, myBookings, slots, serverNowMs]);
+
+  useEffect(() => {
+    setMyRooms({});
+    refreshMyRooms();
+  }, [visibilityMode, unlockHours, tzOffset, bookedSlotsTimingSignature]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  useEffect(() => {
+    if (!globalSettings || myBookings.length === 0) return;
+    const needsCheck = myBookings.some(b => {
+      const slot = slots.find(s => s.id === b.slot_id);
+      if (!slot) return false;
+      const estimatedOpen = isClientEstimateUnlocked(slot, globalSettings, serverNowMs);
+      const cached = myRooms[b.slot_id];
+      return (estimatedOpen && (!cached || !cached.unlocked)) || (!estimatedOpen && cached?.unlocked);
+    });
+    if (needsCheck) {
+      refreshMyRooms();
+    }
+  }, [timeTick, serverOffsetMs]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const getRoomDisplay = (slot: ExamSlot) => {
+    const entry = myRooms[slot.id];
+    const estimatedOpen = isClientEstimateUnlocked(slot, globalSettings, serverNowMs);
+    if (estimatedOpen && entry?.unlocked && entry.roomName) {
+      return { isUnlocked: true, roomName: entry.roomName };
+    }
+    return { isUnlocked: false, roomName: null };
+  };
+
   const getRegistrationMessage = () => {
     if (loading || !globalSettings) return "جاري تحميل الإعدادات...";
-    
-    const now = new Date();
+
+    const now = new Date(serverNowMs);
     const start = globalSettings.registration_start ? new Date(globalSettings.registration_start) : null;
     const end = globalSettings.registration_end ? new Date(globalSettings.registration_end) : null;
-    
+
     if (start) start.setHours(0, 0, 0, 0);
     if (end) end.setHours(23, 59, 59, 999);
 
@@ -157,13 +286,13 @@ export default function BookingPage() {
 
   const handleBook = async (slot: ExamSlot) => {
     if (!profile) return;
-    
+
     if (!isRegistrationActive()) {
       showAlert('فترة التسجيل مغلقة', 'عذراً، فترة التسجيل مغلقة حالياً.', 'error');
       return;
     }
-    
-    const currentInvigilators = slotBookings[slot.id] || 0;
+
+    const currentInvigilators = getSlotCount(slot);
     if (currentInvigilators >= slot.required_invigilators) {
       showAlert('الفترة ممتلئة', 'عذراً، اكتمل العدد المطلوب لهذه الفترة. يرجى اختيار فترة أخرى.', 'error');
       return;
@@ -171,7 +300,7 @@ export default function BookingPage() {
 
     const totalBookedHours = myBookings.reduce((acc, curr) => acc + Math.abs(Number(curr.booked_hours || 0)), 0);
     const requiredHours = Number(profile.required_hours_mode === 'manual' ? (profile.required_hours ?? 16) : (globalSettings?.default_required_hours ?? 16));
-    
+
     let slotHours = 2;
     if (slot.duration_hours !== undefined) {
       slotHours = Math.max(1, Math.abs(Number(slot.duration_hours)));
@@ -200,17 +329,7 @@ export default function BookingPage() {
 
     const proceedWithBooking = async () => {
       setActionLoading(slot.id);
-      console.log('Booking attempt:', {
-        student_id: profile.uid,
-        slot_id: slot.id,
-        booked_hours: slotHours,
-        student_name: profile.name,
-        course_name: slot.course_name,
-        exam_date: slot.exam_date,
-        auth_uid: auth.currentUser?.uid
-      });
       try {
-        // Create booking
         await addDoc(collection(db, 'bookings'), {
           student_id: profile.uid,
           slot_id: slot.id,
@@ -219,8 +338,16 @@ export default function BookingPage() {
           course_name: slot.course_name,
           exam_date: slot.exam_date,
           observer_type: profile.observer_type || 'طالب دراسات',
-          createdAt: new Date().toISOString()
+          createdAt: new Date(serverNowMs).toISOString()
         });
+        // Atomically increment numeric public counter (never touches room config)
+        try {
+          await updateDoc(doc(db, 'slot_stats', slot.id), {
+            count: increment(1),
+          });
+        } catch (statsErr) {
+          console.warn('Could not increment slot_stats:', statsErr);
+        }
       } catch (err) {
         handleFirestoreError(err, OperationType.WRITE, 'bookings');
       } finally {
@@ -253,6 +380,13 @@ export default function BookingPage() {
     setActionLoading(slotId);
     try {
       await deleteDoc(doc(db, 'bookings', booking.id));
+      try {
+        await updateDoc(doc(db, 'slot_stats', slotId), {
+          count: increment(-1),
+        });
+      } catch (statsErr) {
+        console.warn('Could not decrement slot_stats:', statsErr);
+      }
     } catch (err) {
       handleFirestoreError(err, OperationType.DELETE, `bookings/${booking.id}`);
     } finally {
@@ -271,28 +405,30 @@ export default function BookingPage() {
   };
 
   if (loading) {
-    return <div className="flex items-center justify-center py-20">
-      <Loader2 className="animate-spin text-indigo-600" size={40} />
-    </div>;
+    return (
+      <div className="flex items-center justify-center py-20">
+        <Loader2 className="animate-spin text-indigo-600" size={40} />
+      </div>
+    );
   }
 
   return (
-    <div className="space-y-8">
+    <div className="space-y-6 md:space-y-8">
       <header className="flex flex-col md:flex-row md:items-center justify-between gap-4">
-        <div>
-          <h1 className="text-3xl font-bold text-slate-900">حجز فترات المراقبة</h1>
-          <p className="text-slate-500 mt-1">اختر من الفترات المتاحة أدناه لإكمال ساعاتك المطلوبة</p>
+        <div className="min-w-0">
+          <h1 className="text-2xl md:text-3xl font-bold text-slate-900">حجز فترات المراقبة</h1>
+          <p className="text-slate-500 mt-1 text-sm md:text-base">اختر من الفترات المتاحة أدناه لإكمال ساعاتك المطلوبة</p>
         </div>
-        <div className="flex bg-slate-100 p-1 rounded-2xl w-fit self-end md:self-auto">
+        <div className="flex bg-slate-100 p-1 rounded-2xl w-full sm:w-fit self-end md:self-auto">
           <button
             onClick={() => setViewMode('calendar')}
-            className={`px-4 py-2 rounded-xl text-sm font-bold transition-all ${viewMode === 'calendar' ? 'bg-white text-indigo-600 shadow-sm' : 'text-slate-500 hover:text-slate-700'}`}
+            className={`flex-1 sm:flex-initial px-4 py-2 rounded-xl text-sm font-bold transition-all ${viewMode === 'calendar' ? 'bg-white text-indigo-600 shadow-sm' : 'text-slate-500 hover:text-slate-700'}`}
           >
             عرض التقويم
           </button>
           <button
             onClick={() => setViewMode('years')}
-            className={`px-4 py-2 rounded-xl text-sm font-bold transition-all ${viewMode === 'years' ? 'bg-white text-indigo-600 shadow-sm' : 'text-slate-500 hover:text-slate-700'}`}
+            className={`flex-1 sm:flex-initial px-4 py-2 rounded-xl text-sm font-bold transition-all ${viewMode === 'years' ? 'bg-white text-indigo-600 shadow-sm' : 'text-slate-500 hover:text-slate-700'}`}
           >
             عرض حسب السنوات
           </button>
@@ -300,43 +436,43 @@ export default function BookingPage() {
       </header>
 
       {/* Real-time Registration and Exams Schedule Panel */}
-      <div className="grid grid-cols-1 md:grid-cols-2 gap-6" dir="rtl">
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-4 md:gap-6" dir="rtl">
         {/* Card 1: Registration and Booking Period */}
-        <div className={`rounded-3xl border p-6 flex flex-col justify-between gap-4 transition-all shadow-sm ${
-          isRegistrationActive() 
-            ? 'bg-emerald-50/30 border-emerald-100 text-emerald-950' 
+        <div className={`rounded-3xl border p-5 md:p-6 flex flex-col justify-between gap-4 transition-all shadow-sm ${
+          isRegistrationActive()
+            ? 'bg-emerald-50/30 border-emerald-100 text-emerald-950'
             : 'bg-rose-50/30 border-rose-100 text-rose-950'
         }`}>
-          <div className="flex items-start justify-between">
-            <div className="flex items-center gap-3">
-              <div className={`p-2.5 rounded-2xl ${isRegistrationActive() ? 'bg-emerald-100/80 text-emerald-700' : 'bg-rose-100/80 text-rose-700'}`}>
+          <div className="flex items-start justify-between gap-2">
+            <div className="flex items-center gap-3 min-w-0">
+              <div className={`p-2.5 rounded-2xl shrink-0 ${isRegistrationActive() ? 'bg-emerald-100/80 text-emerald-700' : 'bg-rose-100/80 text-rose-700'}`}>
                 <CalendarIcon size={22} />
               </div>
-              <div>
+              <div className="min-w-0">
                 <h2 className="font-bold text-base text-slate-800">فترة التسجيل وحجز المراقبات</h2>
                 <p className="text-xs text-slate-500 mt-0.5">النطاق المتاح لحجز الفترات أو التعديل عليها وإلغائها</p>
               </div>
             </div>
-            
+
             <span className={`px-3 py-1 rounded-full text-xs font-bold shrink-0 ${
-              isRegistrationActive() 
-                ? 'bg-emerald-100 text-emerald-800' 
+              isRegistrationActive()
+                ? 'bg-emerald-100 text-emerald-800'
                 : 'bg-rose-100 text-rose-800'
             }`}>
               {isRegistrationActive() ? 'مفتوح الآن' : 'مغلق حالياً'}
             </span>
           </div>
 
-          <div className="grid grid-cols-2 gap-4 bg-white/95 border border-slate-100 p-4 rounded-2xl text-right">
-            <div>
+          <div className="grid grid-cols-2 gap-3 bg-white/95 border border-slate-100 p-4 rounded-2xl text-right">
+            <div className="min-w-0">
               <span className="block text-xs font-medium text-slate-400">تاريخ بدء التسجيل</span>
-              <span className="text-sm font-bold text-slate-700 mt-1 block">
+              <span className="text-sm font-bold text-slate-700 mt-1 block break-words">
                 {formatDateSafe(globalSettings?.registration_start)}
               </span>
             </div>
-            <div className="border-r border-slate-100 pr-4">
+            <div className="border-r border-slate-100 pr-3 min-w-0">
               <span className="block text-xs font-medium text-slate-400">تاريخ إغلاق الحجز</span>
-              <span className="text-sm font-bold text-slate-700 mt-1 block">
+              <span className="text-sm font-bold text-slate-700 mt-1 block break-words">
                 {formatDateSafe(globalSettings?.registration_end)}
               </span>
             </div>
@@ -344,72 +480,74 @@ export default function BookingPage() {
 
           <p className="text-xs leading-relaxed text-slate-500">
             {isRegistrationActive() ? (
-              <span className="flex items-center gap-1.5">
-                <span className="text-emerald-500 text-sm">●</span>
+              <span className="flex items-start gap-1.5">
+                <span className="text-emerald-500 text-sm shrink-0">●</span>
                 <span>بإمكانك حجز وتعديل فتراتك بحرية تامة حتى موعد الإغلاق المحدد.</span>
               </span>
             ) : (
-              <span className="flex items-center gap-1.5 text-rose-600 font-medium">
-                <span className="text-rose-500 text-sm">●</span>
-                <span>{regMessage || 'فترة الحجز مغلقة حالياً. تم قفل كافة حجوزاتك ومنع الإضافة أو الإلغاء.'}</span>
+              <span className="flex items-start gap-1.5 text-rose-600 font-medium">
+                <span className="text-rose-500 text-sm shrink-0">●</span>
+                <span className="break-words">{regMessage || 'فترة الحجز مغلقة حالياً. تم قفل كافة حجوزاتك ومنع الإضافة أو الإلغاء.'}</span>
               </span>
             )}
           </p>
         </div>
 
         {/* Card 2: Exams Period */}
-        <div className="bg-indigo-50/30 border border-indigo-100/60 rounded-3xl p-6 flex flex-col justify-between gap-4 text-indigo-950 shadow-sm">
+        <div className="bg-indigo-50/30 border border-indigo-100/60 rounded-3xl p-5 md:p-6 flex flex-col justify-between gap-4 text-indigo-950 shadow-sm">
           <div className="flex items-start justify-between">
-            <div className="flex items-center gap-3">
-              <div className="p-2.5 rounded-2xl bg-indigo-100/80 text-indigo-700">
+            <div className="flex items-center gap-3 min-w-0">
+              <div className="p-2.5 rounded-2xl bg-indigo-100/80 text-indigo-700 shrink-0">
                 <Clock size={22} />
               </div>
-              <div>
+              <div className="min-w-0">
                 <h2 className="font-bold text-base text-slate-800">فترة الامتحانات المعتمدة</h2>
                 <p className="text-xs text-slate-500 mt-0.5">النطاق الزمني الكلي لجميع فترات وجداول الامتحانات</p>
               </div>
             </div>
           </div>
 
-          <div className="grid grid-cols-2 gap-4 bg-white/95 border border-slate-100 p-4 rounded-2xl text-right">
-            <div>
+          <div className="grid grid-cols-2 gap-3 bg-white/95 border border-slate-100 p-4 rounded-2xl text-right">
+            <div className="min-w-0">
               <span className="block text-xs font-medium text-slate-400">تاريخ أول امتحان</span>
-              <span className="text-sm font-bold text-slate-700 mt-1 block">
+              <span className="text-sm font-bold text-slate-700 mt-1 block break-words">
                 {formatDateSafe(globalSettings?.exam_start)}
               </span>
             </div>
-            <div className="border-r border-slate-100 pr-4">
+            <div className="border-r border-slate-100 pr-3 min-w-0">
               <span className="block text-xs font-medium text-slate-400">تاريخ آخر امتحان</span>
-              <span className="text-sm font-bold text-slate-700 mt-1 block">
+              <span className="text-sm font-bold text-slate-700 mt-1 block break-words">
                 {formatDateSafe(globalSettings?.exam_end)}
               </span>
             </div>
           </div>
 
-          <p className="text-xs leading-relaxed text-slate-500 flex items-center gap-1.5">
-            <span className="text-indigo-500 text-sm">ℹ️</span>
+          <p className="text-xs leading-relaxed text-slate-500 flex items-start gap-1.5">
+            <Info size={14} className="text-indigo-500 shrink-0 mt-0.5" />
             <span>هذا النطاق هو المعتمد في جدول الكلية للفصل الدراسي الحالي.</span>
           </p>
         </div>
       </div>
 
       {viewMode === 'calendar' ? (
-        <div className="grid grid-cols-1 lg:grid-cols-3 gap-8">
+        <div className="grid grid-cols-1 lg:grid-cols-3 gap-6 md:gap-8">
           {/* Calendar Sidebar */}
           <div className="lg:col-span-1 space-y-6">
-            <div className="bg-white rounded-3xl shadow-sm border border-slate-100 p-6">
-              <div className="flex items-center justify-between mb-6">
-                <h2 className="text-xl font-bold text-slate-900">تقويم الامتحانات</h2>
-                <div className="flex gap-2">
-                  <button 
+            <div className="bg-white rounded-3xl shadow-sm border border-slate-100 p-5 md:p-6">
+              <div className="flex items-center justify-between mb-5">
+                <h2 className="text-lg md:text-xl font-bold text-slate-900">تقويم الامتحانات</h2>
+                <div className="flex gap-1.5">
+                  <button
                     onClick={() => setCurrentMonth(addDays(startOfMonth(currentMonth), -1))}
                     className="p-2 hover:bg-slate-50 rounded-xl text-slate-400"
+                    aria-label="الشهر السابق"
                   >
                     <ChevronRight size={20} />
                   </button>
-                  <button 
+                  <button
                     onClick={() => setCurrentMonth(addDays(endOfMonth(currentMonth), 1))}
                     className="p-2 hover:bg-slate-50 rounded-xl text-slate-400"
+                    aria-label="الشهر التالي"
                   >
                     <ChevronLeft size={20} />
                   </button>
@@ -433,10 +571,10 @@ export default function BookingPage() {
                   const startDate = startOfWeek(monthStart);
                   const endDate = endOfWeek(monthEnd);
                   const calendarDays = eachDayOfInterval({ start: startDate, end: endDate });
-                  
+
                   const examStartParsed = globalSettings?.exam_start ? safeParseISO(globalSettings.exam_start) : null;
                   const examEndParsed = globalSettings?.exam_end ? safeParseISO(globalSettings.exam_end) : null;
-                  const examInterval = examStartParsed && examEndParsed 
+                  const examInterval = examStartParsed && examEndParsed
                     ? { start: examStartParsed, end: examEndParsed }
                     : null;
 
@@ -475,11 +613,11 @@ export default function BookingPage() {
 
               <div className="mt-6 space-y-2">
                 <div className="flex items-center gap-2 text-xs text-slate-500">
-                  <div className="w-3 h-3 rounded bg-indigo-50" />
+                  <div className="w-3 h-3 rounded bg-indigo-50 shrink-0" />
                   <span>فترة الامتحانات المحددة</span>
                 </div>
                 <div className="flex items-center gap-2 text-xs text-slate-500">
-                  <div className="w-3 h-3 rounded-full bg-indigo-600" />
+                  <div className="w-3 h-3 rounded-full bg-indigo-600 shrink-0" />
                   <span>أيام تحتوي على فترات مراقبة</span>
                 </div>
               </div>
@@ -487,12 +625,12 @@ export default function BookingPage() {
           </div>
 
           {/* Slots List */}
-          <div className="lg:col-span-2 space-y-6">
-            <div className="flex items-center justify-between">
-              <h2 className="text-2xl font-bold text-slate-900">
+          <div className="lg:col-span-2 space-y-5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h2 className="text-xl md:text-2xl font-bold text-slate-900">
                 فترات يوم {format(selectedDate, 'EEEE d MMMM', { locale: ar })}
               </h2>
-              <div className="bg-indigo-50 text-indigo-600 px-4 py-2 rounded-2xl text-sm font-bold">
+              <div className="bg-indigo-50 text-indigo-600 px-4 py-1.5 rounded-2xl text-xs md:text-sm font-bold shrink-0">
                 {slots.filter(s => {
                   const parsed = safeParseISO(s.exam_date);
                   return parsed ? isSameDay(parsed, selectedDate) : false;
@@ -500,7 +638,7 @@ export default function BookingPage() {
               </div>
             </div>
 
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4 md:gap-6">
               {slots
                 .filter(s => {
                   const parsed = safeParseISO(s.exam_date);
@@ -508,20 +646,20 @@ export default function BookingPage() {
                 })
                 .sort((a, b) => a.start_time.localeCompare(b.start_time))
                 .map((slot) => (
-                  <SlotCard 
+                  <SlotCard
                     key={slot.id}
                     slot={slot}
-                    isBooked={myBookings.some(b => b.slot_id === slot.id)}
-                    allBookings={allBookings}
-                    studentId={profile?.uid || ''}
-                    currentInvigilators={slotBookings[slot.id] || 0}
+                    myBooking={myBookings.find(b => b.slot_id === slot.id)}
+                    roomDisplay={getRoomDisplay(slot)}
+                    waitMessage={waitMessage}
+                    currentInvigilators={getSlotCount(slot)}
                     actionLoading={actionLoading}
                     isRegistrationActive={isRegistrationActive()}
                     onBook={handleBook}
                     onCancel={handleCancel}
                   />
                 ))}
-              
+
               {slots.filter(s => {
                 const parsed = safeParseISO(s.exam_date);
                 return parsed ? isSameDay(parsed, selectedDate) : false;
@@ -535,34 +673,34 @@ export default function BookingPage() {
           </div>
         </div>
       ) : (
-        <div className="space-y-12">
+        <div className="space-y-10">
           {[1, 2, 3, 4, 5, 6, 7].map((year) => {
             const yearSlots = slots.filter(s => s.academic_year === year);
             const yearNames = ['الأولى', 'الثانية', 'الثالثة', 'الرابعة', 'الخامسة', 'ماجستير أكاديمي', 'ماجستير تأهيل وتخصص'];
-            
+
             if (yearSlots.length === 0) return null;
 
             return (
-              <section key={year} className="space-y-6">
+              <section key={year} className="space-y-5">
                 <div className="flex items-center gap-4">
                   <div className="h-px flex-1 bg-slate-200" />
-                  <h2 className="text-xl font-bold text-slate-400 px-4">
+                  <h2 className="text-lg md:text-xl font-bold text-slate-500 px-3 shrink-0">
                     {year === 6 ? 'ماجستير أكاديمي' : year === 7 ? 'ماجستير تأهيل وتخصص' : `السنة ${yearNames[year - 1]}`}
                   </h2>
                   <div className="h-px flex-1 bg-slate-200" />
                 </div>
-                
-                <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
+
+                <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4 md:gap-6">
                   {yearSlots
                     .sort((a, b) => a.exam_date.localeCompare(b.exam_date) || a.start_time.localeCompare(b.start_time))
                     .map((slot) => (
-                      <SlotCard 
+                      <SlotCard
                         key={slot.id}
                         slot={slot}
-                        isBooked={myBookings.some(b => b.slot_id === slot.id)}
-                        allBookings={allBookings}
-                        studentId={profile?.uid || ''}
-                        currentInvigilators={slotBookings[slot.id] || 0}
+                        myBooking={myBookings.find(b => b.slot_id === slot.id)}
+                        roomDisplay={getRoomDisplay(slot)}
+                        waitMessage={waitMessage}
+                        currentInvigilators={getSlotCount(slot)}
                         actionLoading={actionLoading}
                         isRegistrationActive={isRegistrationActive()}
                         onBook={handleBook}
@@ -581,7 +719,7 @@ export default function BookingPage() {
       {alertModal.isOpen && (
         <div className="fixed inset-0 z-[200] flex items-center justify-center p-4 bg-black/50 backdrop-blur-sm animate-in fade-in duration-200 text-right" dir="rtl">
           <div className="bg-white w-full max-w-md rounded-3xl shadow-2xl overflow-hidden animate-in zoom-in-95 duration-200 border border-slate-100 flex flex-col">
-            <div className="p-6 pb-4 flex items-center gap-3 border-b border-slate-50 bg-slate-50/50 flex-row-reverse justify-end">
+            <div className="p-6 pb-4 flex items-center gap-3 border-b border-slate-50 bg-slate-50/50">
               {alertModal.type === 'error' && (
                 <div className="w-10 h-10 rounded-full bg-red-50 flex items-center justify-center text-red-600 shrink-0">
                   <XCircle size={22} />
@@ -602,13 +740,13 @@ export default function BookingPage() {
                   <Info size={22} />
                 </div>
               )}
-              <h3 className="text-lg font-bold text-slate-900">{alertModal.title}</h3>
+              <h3 className="text-lg font-bold text-slate-900 break-words">{alertModal.title}</h3>
             </div>
-            
+
             <div className="p-6">
-              <p className="text-slate-600 leading-relaxed text-sm whitespace-pre-line text-right">{alertModal.message}</p>
+              <p className="text-slate-600 leading-relaxed text-sm whitespace-pre-line text-right break-words">{alertModal.message}</p>
             </div>
-            
+
             <div className="p-6 pt-0 flex gap-3">
               {alertModal.onConfirm ? (
                 <>
@@ -647,9 +785,9 @@ export default function BookingPage() {
 
 interface SlotCardProps {
   slot: ExamSlot;
-  isBooked: boolean;
-  allBookings: Booking[];
-  studentId: string;
+  myBooking?: Booking;
+  roomDisplay: { isUnlocked: boolean; roomName: string | null };
+  waitMessage: string;
   currentInvigilators: number;
   actionLoading: string | null;
   isRegistrationActive: boolean;
@@ -658,36 +796,21 @@ interface SlotCardProps {
   showDate?: boolean;
 }
 
-function SlotCard({ slot, isBooked, allBookings, studentId, currentInvigilators, actionLoading, isRegistrationActive, onBook, onCancel, showDate }: SlotCardProps) {
+function SlotCard({ slot, myBooking, roomDisplay, waitMessage, currentInvigilators, actionLoading, isRegistrationActive, onBook, onCancel, showDate }: SlotCardProps) {
+  const isBooked = Boolean(myBooking);
   const isFull = currentInvigilators >= slot.required_invigilators;
   const yearNames = ['الأولى', 'الثانية', 'الثالثة', 'الرابعة', 'الخامسة', 'ماجستير أكاديمي', 'ماجستير تأهيل وتخصص'];
 
-  // Calculate student assigned room if booked
-  const slotBookingsList = allBookings.filter(b => b.slot_id === slot.id);
-  const myBooking = slotBookingsList.find(b => b.student_id === studentId);
-
-  let assignedRoom = '';
-  if (isBooked && myBooking) {
-    const sortedBookings = [...slotBookingsList].sort((a, b) => {
-      const timeA = a.createdAt ? new Date(a.createdAt).getTime() : 0;
-      const timeB = b.createdAt ? new Date(b.createdAt).getTime() : 0;
-      if (timeA !== timeB) return timeA - timeB;
-      return a.id.localeCompare(b.id);
-    });
-    const rooms = getSlotRooms(slot);
-    assignedRoom = rooms.length > 0 ? getObserverRoom(slot, myBooking, sortedBookings) : (slot.location || 'القاعة العامة');
-  }
-
   return (
-    <div 
+    <div
       className={`
-        bg-white rounded-3xl shadow-sm border p-6 flex flex-col transition-all text-right
+        bg-white rounded-3xl shadow-sm border p-5 md:p-6 flex flex-col transition-all text-right
         ${isBooked ? 'border-indigo-200 ring-1 ring-indigo-100' : 'border-slate-100'}
         ${isFull && !isBooked ? 'opacity-75 grayscale-[0.5]' : ''}
       `}
     >
-      <div className="flex justify-between items-start mb-4 flex-row-reverse">
-        <div className="flex flex-col gap-1 items-end">
+      <div className="flex justify-between items-start gap-2 mb-3">
+        <div className="flex flex-col gap-1 items-start min-w-0">
           <span className={`
             px-3 py-1 rounded-full text-[10px] font-bold w-fit
             ${slot.session_type === 'morning' ? 'bg-amber-50 text-amber-600' : 'bg-indigo-50 text-indigo-600'}
@@ -695,38 +818,45 @@ function SlotCard({ slot, isBooked, allBookings, studentId, currentInvigilators,
             {slot.session_type === 'morning' ? 'فترة صباحية' : 'فترة مسائية'}
           </span>
           {showDate ? (
-            <span className="text-[10px] font-bold text-indigo-600">
+            <span className="text-[11px] font-bold text-indigo-600 break-words">
               {(() => {
                 const parsed = safeParseISO(slot.exam_date);
                 return parsed ? format(parsed, 'EEEE d MMMM', { locale: ar }) : slot.exam_date || 'تاريخ غير صالح';
               })()}
             </span>
           ) : (
-            <span className="text-[10px] font-bold text-slate-400">
+            <span className="text-[11px] font-bold text-slate-400">
               {slot.academic_year === 6 ? 'ماجستير أكاديمي' : slot.academic_year === 7 ? 'ماجستير تأهيل وتخصص' : `السنة ${yearNames[slot.academic_year - 1]}`}
             </span>
           )}
         </div>
         {isBooked && (
-          <span className="flex items-center gap-1 text-emerald-600 text-xs font-bold flex-row-reverse">
+          <span className="flex items-center gap-1 text-emerald-600 text-xs font-bold shrink-0">
             <Check size={14} />
-            تم الحجز
+            <span>تم الحجز</span>
           </span>
         )}
       </div>
 
-      <h3 className="text-lg font-bold text-slate-900 mb-4 line-clamp-2 h-14">{slot.course_name}</h3>
+      <h3 className="text-base md:text-lg font-bold text-slate-900 mb-3 leading-snug break-words min-h-[2.75rem]">
+        {slot.course_name}
+      </h3>
 
-      <div className="space-y-3 mb-6 flex-1 text-right">
-        <div className="flex items-center gap-3 text-slate-600 flex-row-reverse">
+      <div className="space-y-2.5 mb-5 flex-1 text-right">
+        <div className="flex items-center gap-2.5 text-slate-600">
           <Clock size={16} className="text-slate-400 shrink-0" />
-          <span className="text-xs">{slot.start_time} - {slot.end_time}</span>
+          <span className="text-xs font-medium">{slot.start_time} - {slot.end_time}</span>
         </div>
-        <div className="flex items-center gap-3 text-slate-600 flex-row-reverse">
-          <MapPin size={16} className="text-slate-400 shrink-0" />
-          <span className="text-xs">{slot.location || 'غير محدد'}</span>
-        </div>
-        <div className="flex items-center gap-3 text-slate-600 flex-row-reverse">
+
+        {/* Never reveal slot location while locked */}
+        {isBooked && roomDisplay.isUnlocked && roomDisplay.roomName && (
+          <div className="flex items-center gap-2.5 text-indigo-700">
+            <MapPin size={16} className="text-indigo-500 shrink-0" />
+            <span className="text-xs font-bold break-words">{roomDisplay.roomName}</span>
+          </div>
+        )}
+
+        <div className="flex items-center gap-2.5 text-slate-600">
           <Users size={16} className="text-slate-400 shrink-0" />
           <span className="text-xs">
             {currentInvigilators} / {slot.required_invigilators} مراقبين
@@ -736,18 +866,25 @@ function SlotCard({ slot, isBooked, allBookings, studentId, currentInvigilators,
           </span>
         </div>
 
-        {/* Display Assigned Room and Attendance */}
+        {/* Display Assigned Room (when unlocked by server) or Static Lock Notice */}
         {isBooked && myBooking && (
-          <div className="mt-4 pt-4 border-t border-slate-100 space-y-2.5">
-            <div className="bg-indigo-50/70 border border-indigo-100 p-2.5 rounded-xl flex items-center justify-between text-indigo-900 text-xs font-bold flex-row-reverse">
-              <span className="text-[11px] text-indigo-700 font-semibold">القاعة المخصصة لك:</span>
-              <span className="bg-indigo-600 text-white px-2 py-0.5 rounded-lg text-xs">{assignedRoom}</span>
-            </div>
+          <div className="mt-3 pt-3 border-t border-slate-100 space-y-2.5">
+            {roomDisplay.isUnlocked && roomDisplay.roomName ? (
+              <div className="bg-indigo-50/70 border border-indigo-100 p-2.5 rounded-xl flex flex-wrap items-center justify-between gap-2 text-indigo-900 text-xs font-bold">
+                <span className="text-[11px] text-indigo-700 font-semibold">القاعة المخصصة لك:</span>
+                <span className="bg-indigo-600 text-white px-2.5 py-0.5 rounded-lg text-xs break-words">{roomDisplay.roomName}</span>
+              </div>
+            ) : (
+              <div className="bg-amber-50 border border-amber-200 p-3 rounded-xl flex items-start gap-2 text-amber-900 text-xs font-semibold leading-relaxed">
+                <Lock size={14} className="text-amber-600 shrink-0 mt-0.5" />
+                <span className="break-words">{waitMessage}</span>
+              </div>
+            )}
 
             {myBooking.attendance_status && myBooking.attendance_status !== 'pending' && (
-              <div className={`p-2.5 rounded-xl border flex items-center justify-between text-xs font-bold flex-row-reverse ${
-                myBooking.attendance_status === 'present' 
-                  ? 'bg-emerald-50/70 border-emerald-100 text-emerald-800' 
+              <div className={`p-2.5 rounded-xl border flex items-center justify-between text-xs font-bold ${
+                myBooking.attendance_status === 'present'
+                  ? 'bg-emerald-50/70 border-emerald-100 text-emerald-800'
                   : 'bg-red-50/70 border-red-100 text-red-800'
               }`}>
                 <span className="text-[11px] font-semibold">حالة حضورك:</span>

@@ -19,6 +19,21 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
     checkAndRunTrimming();
   }, [location.pathname]);
 
+  // Lock background page scroll while mobile drawer is open
+  React.useEffect(() => {
+    if (!isMenuOpen) return;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    return () => {
+      document.body.style.overflow = prevOverflow;
+    };
+  }, [isMenuOpen]);
+
+  // Close drawer automatically on route change
+  React.useEffect(() => {
+    setIsMenuOpen(false);
+  }, [location.pathname]);
+
   const handleLogout = async () => {
     await auth.signOut();
     navigate('/');
@@ -26,7 +41,7 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
 
   const isExamOfficer = profile?.role === 'exam_officer';
 
-  const navItems = isAdmin 
+  const navItems = isAdmin
     ? [
         { name: 'لوحة التحكم', path: '/admin', icon: LayoutDashboard },
         { name: 'البرنامج الامتحاني', path: '/admin/slots', icon: Calendar },
@@ -50,31 +65,48 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
       ];
 
   return (
-    <div className="min-h-screen flex flex-col md:flex-row">
+    <div className="min-h-[100dvh] flex flex-col md:flex-row bg-slate-50">
       {/* Mobile Header */}
-      <div 
-        className="md:hidden bg-white border-b px-4 pb-3 flex justify-between items-center sticky top-0 z-50 shadow-sm"
-        style={{ paddingTop: 'calc(env(safe-area-inset-top, 24px) + 12px)' }}
+      <header
+        className="md:hidden bg-white border-b border-slate-200 px-4 pb-3 flex justify-between items-center sticky top-0 z-50 shadow-sm"
+        style={{ paddingTop: 'calc(env(safe-area-inset-top, 0px) + 12px)' }}
       >
         <Logo className="w-8 h-8" />
-        <button onClick={() => setIsMenuOpen(!isMenuOpen)}>
-          {isMenuOpen ? <X /> : <Menu />}
+        <button
+          onClick={() => setIsMenuOpen(!isMenuOpen)}
+          className="p-2 -ml-2 rounded-xl text-slate-700 hover:bg-slate-100 active:bg-slate-200 transition-colors"
+          aria-label={isMenuOpen ? 'إغلاق القائمة' : 'فتح القائمة'}
+        >
+          {isMenuOpen ? <X size={24} /> : <Menu size={24} />}
         </button>
-      </div>
+      </header>
 
-      {/* Sidebar */}
-      <aside 
+      {/* Sidebar / RTL Mobile Slide-out Drawer */}
+      <aside
         className={`
-          fixed inset-0 z-40 md:relative md:z-0
-          bg-white border-l w-64 flex-shrink-0 flex flex-col
+          fixed right-0 top-0 bottom-0 h-[100dvh] z-50 md:sticky md:top-0 md:z-0 md:h-[100dvh]
+          bg-white border-l border-slate-200 w-72 max-w-[85vw] md:w-64 flex-shrink-0 flex flex-col
+          overflow-y-auto overscroll-contain shadow-2xl md:shadow-none
           transition-transform duration-300 ease-in-out
           ${isMenuOpen ? 'translate-x-0' : 'translate-x-full md:translate-x-0'}
-          md:pt-0
         `}
         style={{
-          paddingTop: isMenuOpen ? 'calc(env(safe-area-inset-top, 24px) + 12px)' : undefined
+          paddingTop: 'env(safe-area-inset-top, 0px)',
+          paddingBottom: 'env(safe-area-inset-bottom, 0px)',
         }}
       >
+        {/* Mobile Drawer Header */}
+        <div className="md:hidden flex items-center justify-between px-4 py-3 border-b border-slate-100">
+          <Logo className="w-8 h-8" />
+          <button
+            onClick={() => setIsMenuOpen(false)}
+            className="p-2 rounded-xl text-slate-600 hover:bg-slate-100 transition-colors"
+            aria-label="إغلاق القائمة"
+          >
+            <X size={22} />
+          </button>
+        </div>
+
         <div className="p-6 hidden md:block">
           <Logo className="w-10 h-10" />
         </div>
@@ -89,36 +121,36 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
                 to={item.path}
                 onClick={() => setIsMenuOpen(false)}
                 className={`
-                  flex items-center gap-3 px-4 py-3 rounded-xl transition-colors
-                  ${isActive 
-                    ? 'bg-indigo-50 text-indigo-600 font-medium' 
+                  flex items-center gap-3 px-4 py-3 rounded-xl transition-colors text-sm font-medium
+                  ${isActive
+                    ? 'bg-indigo-50 text-indigo-600 font-bold'
                     : 'text-slate-600 hover:bg-slate-50'}
                 `}
               >
-                <Icon size={20} />
-                <span>{item.name}</span>
+                <Icon size={20} className="shrink-0" />
+                <span className="break-words">{item.name}</span>
               </Link>
             );
           })}
         </nav>
 
-        <div className="p-4 border-t">
+        <div className="p-4 border-t border-slate-100 mt-auto">
           {canInstall && (
             <button
               onClick={installApp}
               className="w-full flex items-center gap-3 px-4 py-3 mb-2 text-indigo-600 bg-indigo-50 hover:bg-indigo-100 rounded-xl transition-colors font-bold text-sm"
             >
-              <Download size={20} />
+              <Download size={20} className="shrink-0" />
               <span>تنزيل التطبيق</span>
             </button>
           )}
-          <div className="flex items-center gap-3 px-4 py-3 mb-2">
-            <div className="w-10 h-10 rounded-full bg-indigo-100 flex items-center justify-center text-indigo-600 text-xl font-bold overflow-hidden">
+          <div className="flex items-center gap-3 px-3 py-3 mb-2">
+            <div className="w-10 h-10 rounded-full bg-indigo-100 flex items-center justify-center text-indigo-600 text-xl font-bold overflow-hidden shrink-0">
               {profile?.avatar_emoji || profile?.name?.charAt(0) || 'U'}
             </div>
             <div className="flex-1 min-w-0">
-              <p className="text-sm font-medium text-slate-900 truncate">{profile?.name}</p>
-              <div className="mt-0.5">
+              <p className="text-sm font-medium text-slate-900 break-words leading-snug">{profile?.name}</p>
+              <div className="mt-1">
                 {isAdmin ? (
                   <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold bg-indigo-100 text-indigo-700 ring-1 ring-inset ring-indigo-200">
                     مدير
@@ -137,18 +169,18 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
           </div>
           <button
             onClick={handleLogout}
-            className="w-full flex items-center gap-3 px-4 py-3 text-red-600 hover:bg-red-50 rounded-xl transition-colors"
+            className="w-full flex items-center gap-3 px-4 py-3 text-red-600 hover:bg-red-50 rounded-xl transition-colors font-medium text-sm"
           >
-            <LogOut size={20} />
+            <LogOut size={20} className="shrink-0" />
             <span>تسجيل الخروج</span>
           </button>
-          
+
           <DeveloperFooter className="mt-4 pt-4 border-t" />
         </div>
       </aside>
 
       {/* Main Content */}
-      <main className="flex-1 min-w-0 w-full max-w-full p-4 md:p-8 overflow-y-visible md:overflow-y-auto">
+      <main className="flex-1 min-w-0 w-full max-w-full p-4 md:p-8 pb-8">
         <div className="max-w-6xl mx-auto w-full">
           {children}
         </div>
@@ -156,9 +188,10 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
 
       {/* Overlay for mobile menu */}
       {isMenuOpen && (
-        <div 
-          className="fixed inset-0 bg-black/20 z-30 md:hidden"
+        <div
+          className="fixed inset-0 bg-black/30 backdrop-blur-[1px] z-40 md:hidden"
           onClick={() => setIsMenuOpen(false)}
+          aria-hidden="true"
         />
       )}
     </div>

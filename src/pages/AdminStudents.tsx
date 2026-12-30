@@ -7,6 +7,8 @@ import { handleFirestoreError, OperationType } from '../utils/errorHandlers';
 import { Search, Mail, Phone, IdCard, Clock, Loader2, Edit2, Download, Trash2, ChevronDown, CheckCircle2, XCircle, MessageSquare, Save, Image as ImageIcon, Check, X } from 'lucide-react';
 import SecurityConfirmModal from '../components/SecurityConfirmModal';
 import NoteInputWithModal from '../components/NoteInputWithModal';
+import { SlotRoomsConfig } from '../types';
+import { extractRoomConfig, syncSlotSecurityData } from '../utils/observerRoomSecurity';
 
 // Admin Note Input Component for better state management
 const AdminNoteInput = ({ 
@@ -251,10 +253,30 @@ export default function AdminStudents() {
   const handleDeleteStudent = async (uid: string) => {
     try {
       await deleteDoc(doc(db, 'users', uid));
-      // Also delete their bookings? Usually yes to keep DB clean
+      // Also delete their bookings and resync affected slots
       const studentBookings = bookings.filter(b => b.student_id === uid);
+      const affectedSlotIds = Array.from(new Set(studentBookings.map(b => b.slot_id)));
       for (const b of studentBookings) {
         await deleteDoc(doc(db, 'bookings', b.id));
+      }
+      for (const slotId of affectedSlotIds) {
+        const slot = slots.find(s => s.id === slotId);
+        if (!slot || slot.isDeleted) continue;
+        try {
+          const roomSnap = await getDoc(doc(db, 'slot_rooms', slotId));
+          const roomConfig = roomSnap.exists() ? (roomSnap.data() as SlotRoomsConfig) : extractRoomConfig(slot);
+          const remaining = bookings.filter(b => b.slot_id === slotId && b.student_id !== uid);
+          await syncSlotSecurityData({
+            slotId,
+            slot,
+            roomConfig,
+            slotBookings: remaining,
+            settings: globalSettings,
+            stripLegacyFromExamSlot: false,
+          });
+        } catch (syncErr) {
+          console.warn('Could not resync slot after student delete:', syncErr);
+        }
       }
     } catch (err) {
       handleFirestoreError(err, OperationType.DELETE, `users/${uid}`);
@@ -402,10 +424,33 @@ export default function AdminStudents() {
         observer_type: type
       });
       const userBookings = bookings.filter(b => b.student_id === uid);
+      const affectedSlotIds = Array.from(new Set(userBookings.map(b => b.slot_id)));
       for (const b of userBookings) {
         await updateDoc(doc(db, 'bookings', b.id), {
           observer_type: type
         });
+      }
+      // Recompute server-gated room assignments because observer_type affects room priority
+      for (const slotId of affectedSlotIds) {
+        const slot = slots.find(s => s.id === slotId);
+        if (!slot || slot.isDeleted) continue;
+        try {
+          const roomSnap = await getDoc(doc(db, 'slot_rooms', slotId));
+          const roomConfig = roomSnap.exists() ? (roomSnap.data() as SlotRoomsConfig) : extractRoomConfig(slot);
+          const updatedSlotBookings = bookings
+            .filter(b => b.slot_id === slotId)
+            .map(b => (b.student_id === uid ? { ...b, observer_type: type as any } : b));
+          await syncSlotSecurityData({
+            slotId,
+            slot,
+            roomConfig,
+            slotBookings: updatedSlotBookings,
+            settings: globalSettings,
+            stripLegacyFromExamSlot: false,
+          });
+        } catch (syncErr) {
+          console.warn('Could not resync slot after observer_type change:', syncErr);
+        }
       }
     } catch (err) {
       handleFirestoreError(err, OperationType.UPDATE, `users/${uid}`);
@@ -611,17 +656,270 @@ export default function AdminStudents() {
         </div>
       </div>
 
-      {/* Mobile Scroll Hint */}
-      <div className="md:hidden bg-indigo-50/50 border border-indigo-100/50 text-indigo-700 text-xs font-bold py-3 px-4 rounded-2xl flex items-center justify-between gap-2 shadow-xs animate-pulse">
-        <span className="flex items-center gap-1.5">
-          <span>💡</span>
-          <span>اسحب الجدول لليمين واليسار لمشاهدة كامل البيانات (الساعات، الملاحظات، الأزرار)</span>
-        </span>
-        <span className="text-sm">↔️</span>
+      {/* Mobile Smart Cards View */}
+      <div className="md:hidden space-y-3">
+        {filteredStudents.map((student) => {
+          const currentStudentBookings = studentBookings.filter(b => b.student_id === student.uid);
+          const studentHours = currentStudentBookings.reduce((acc, curr) => acc + curr.booked_hours, 0);
+          const required = student.required_hours_mode === 'manual'
+            ? (student.required_hours ?? 16)
+            : (globalSettings?.default_required_hours ?? 16);
+          const isExpanded = expandedStudent === student.uid;
+
+          return (
+            <div key={student.uid} className="bg-white rounded-2xl shadow-sm border border-slate-100 p-4 space-y-3.5">
+              {/* Top: Avatar + Name + Email + Expand toggle */}
+              <div className="flex items-start gap-3">
+                <div className="w-11 h-11 rounded-full bg-indigo-50 flex items-center justify-center text-indigo-600 text-lg font-bold overflow-hidden border border-slate-100 shrink-0">
+                  {student.profile_image_url ? (
+                    <img src={student.profile_image_url} alt="" className="w-full h-full object-cover" referrerPolicy="no-referrer" />
+                  ) : (
+                    student.avatar_emoji || student.name.charAt(0)
+                  )}
+                </div>
+                <div className="flex-1 min-w-0">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="font-bold text-slate-900 text-sm break-words leading-snug">{student.name}</span>
+                    {student.status === 'pending' && student.requested_role === 'admin' && (
+                      <span className="bg-indigo-100 text-indigo-700 text-[10px] px-1.5 py-0.5 rounded-full font-bold">طلب مدير</span>
+                    )}
+                    {student.status === 'pending' && student.requested_role === 'student' && (
+                      <span className="bg-emerald-100 text-emerald-700 text-[10px] px-1.5 py-0.5 rounded-full font-bold">طلب مراقب</span>
+                    )}
+                  </div>
+                  <p className="text-[11px] text-slate-400 break-all mt-0.5" dir="ltr">{student.email}</p>
+                  {(student.status === 'pending' || !student.status) && (
+                    <div className="mt-1.5">
+                      {student.email_verified ? (
+                        <span className="inline-flex items-center gap-1 bg-emerald-50 text-emerald-700 text-[10px] px-2 py-0.5 rounded-lg font-bold border border-emerald-200">
+                          <span className="w-1.5 h-1.5 bg-emerald-500 rounded-full shrink-0"></span>
+                          <span>تم تأكيد الإيميل برمجياً</span>
+                        </span>
+                      ) : (
+                        <span className="inline-flex items-center gap-1 bg-rose-50 text-rose-700 text-[10px] px-2 py-0.5 rounded-lg font-bold border border-rose-200">
+                          <span className="w-1.5 h-1.5 bg-rose-500 rounded-full shrink-0"></span>
+                          <span>لم يتم تأكيد الإيميل بعد</span>
+                        </span>
+                      )}
+                    </div>
+                  )}
+                </div>
+                <button
+                  onClick={() => setExpandedStudent(isExpanded ? null : student.uid)}
+                  className={`p-2 rounded-xl transition-transform shrink-0 ${isExpanded ? 'rotate-180 bg-indigo-100 text-indigo-600' : 'text-slate-400 bg-slate-50 hover:bg-slate-100'}`}
+                  aria-label="عرض سجل الحجوزات"
+                >
+                  <ChevronDown size={18} />
+                </button>
+              </div>
+
+              {/* University Info & Observer Type */}
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100">
+                <div className="text-xs text-slate-600 min-w-0">
+                  <div className="flex items-center gap-1 font-medium">
+                    <IdCard size={13} className="shrink-0 text-slate-400" />
+                    <span className="break-words">{student.university_id || '-'}</span>
+                  </div>
+                  {student.department && (
+                    <div className="text-[11px] text-slate-400 break-words mt-0.5">{student.department}</div>
+                  )}
+                </div>
+                <div className="relative w-36 shrink-0">
+                  <select
+                    value={student.observer_type || 'طالب دراسات'}
+                    onChange={async (e) => {
+                      const newType = e.target.value as any;
+                      await handleUpdateObserverType(student.uid, newType);
+                    }}
+                    className="w-full pr-2.5 pl-6 py-1.5 bg-indigo-50/70 border border-indigo-100 rounded-xl text-xs font-bold text-indigo-700 outline-none appearance-none text-right"
+                  >
+                    <option value="طالب دراسات">طالب دراسات</option>
+                    <option value="موظف">موظف</option>
+                    <option value="أمين قاعة">أمين قاعة</option>
+                    <option value="دكتور مشرف">دكتور مشرف</option>
+                  </select>
+                  <ChevronDown size={12} className="absolute left-2 top-1/2 -translate-y-1/2 text-indigo-600 pointer-events-none" />
+                </div>
+              </div>
+
+              {/* Student Note */}
+              {student.student_note && (
+                <div className="text-xs text-indigo-700 bg-indigo-50/70 border border-indigo-100 px-3 py-2 rounded-xl break-words">
+                  <span className="font-bold text-indigo-500 ml-1">ملاحظة المراقب:</span>
+                  {student.student_note}
+                </div>
+              )}
+
+              {/* Hours Progress & Edit */}
+              <div className="flex items-center justify-between gap-3 bg-slate-50 rounded-xl p-3">
+                <div className="flex-1 min-w-0">
+                  <div className="flex items-center justify-between gap-2 mb-1">
+                    <span className="text-xs font-bold text-slate-900">{studentHours} / {required} ساعة</span>
+                    <span className={`text-[10px] font-bold px-1.5 py-0.5 rounded-md ${
+                      student.required_hours_mode === 'manual'
+                        ? 'bg-amber-50 text-amber-600 border border-amber-200'
+                        : 'bg-white text-slate-500 border border-slate-200'
+                    }`}>
+                      {student.required_hours_mode === 'manual' ? 'يدوي' : 'افتراضي'}
+                    </span>
+                  </div>
+                  <div className="w-full h-1.5 bg-slate-200 rounded-full overflow-hidden">
+                    <div className="h-full bg-indigo-600" style={{ width: `${Math.min(100, (studentHours / required) * 100)}%` }} />
+                  </div>
+                </div>
+                <button
+                  onClick={() => setEditingHours({
+                    uid: student.uid,
+                    hours: student.required_hours || globalSettings?.default_required_hours || 16,
+                    mode: student.required_hours_mode || 'default'
+                  })}
+                  className="p-2 bg-white border border-slate-200 rounded-xl text-slate-500 hover:text-indigo-600 shrink-0"
+                  title="تعديل الساعات"
+                >
+                  <Edit2 size={14} />
+                </button>
+              </div>
+
+              {/* Actions Row (flex-wrap so buttons never clip) */}
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100">
+                <div className="flex items-center gap-2">
+                  <AdminNoteInput
+                    initialValue={student.admin_note || ''}
+                    onSave={(val) => handleUpdateAdminNote(student.uid, val)}
+                  />
+                  <span className="text-[11px] text-slate-500 font-medium">ملاحظة الأدمن</span>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  {(student.status === 'pending' || !student.status || student.status === 'frozen') && (
+                    <button
+                      onClick={() => requestSecurityConfirm(
+                        () => handleActivateStudent(student),
+                        'تفعيل حساب المراقب',
+                        `يرجى إدخال كلمة المرور الموحدة لتأكيد تفعيل حساب المراقب: ${student.name}`
+                      )}
+                      disabled={updatingStatus === student.uid}
+                      className="flex items-center gap-1.5 bg-emerald-50 text-emerald-600 px-3 py-2 rounded-xl text-xs font-bold hover:bg-emerald-100 transition-all disabled:opacity-50"
+                      title={`تفعيل كـ ${student.requested_role === 'admin' ? 'مدير' : 'مراقب'}`}
+                    >
+                      {updatingStatus === student.uid ? <Loader2 size={14} className="animate-spin" /> : <CheckCircle2 size={14} />}
+                      <span>تفعيل {student.requested_role === 'admin' ? '(مدير)' : ''}</span>
+                    </button>
+                  )}
+                  {student.status === 'active' && (
+                    <button
+                      onClick={() => requestSecurityConfirm(
+                        () => handleFreezeStudent(student.uid),
+                        'تجميد حساب المراقب',
+                        `يرجى إدخال كلمة المرور الموحدة لتأكيد تجميد حساب المراقب: ${student.name}`
+                      )}
+                      disabled={updatingStatus === student.uid}
+                      className="p-2.5 bg-amber-50 text-amber-600 hover:bg-amber-100 rounded-xl transition-all disabled:opacity-50 inline-flex items-center justify-center"
+                      title="تجميد المراقب"
+                    >
+                      {updatingStatus === student.uid ? <Loader2 size={15} className="animate-spin" /> : <XCircle size={15} />}
+                    </button>
+                  )}
+                  <button
+                    onClick={() => setDeleteConfirmStudent(student.uid)}
+                    className="p-2.5 bg-rose-50 text-rose-600 hover:bg-rose-100 rounded-xl transition-all inline-flex items-center justify-center"
+                    title="حذف المراقب نهائياً"
+                  >
+                    <Trash2 size={15} />
+                  </button>
+                </div>
+              </div>
+
+              {/* Expanded Bookings History */}
+              {isExpanded && (
+                <div className="pt-3 border-t border-slate-100 space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <h4 className="font-bold text-slate-700 text-xs">سجل فترات المراقبة والالتزام</h4>
+                    {student.id_card_image_url && (
+                      <a
+                        href={student.id_card_image_url}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="text-xs text-indigo-600 hover:underline flex items-center gap-1"
+                      >
+                        <ImageIcon size={13} /> البطاقة الجامعية
+                      </a>
+                    )}
+                  </div>
+                  {currentStudentBookings.length > 0 ? (
+                    currentStudentBookings.map((booking) => (
+                      <div key={booking.id} className="bg-slate-50 rounded-xl p-3 space-y-2.5">
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="min-w-0 flex-1">
+                            <p className="font-bold text-slate-900 text-xs break-words">{booking.course_name}</p>
+                            <p className="text-[11px] text-slate-500 mt-0.5">{booking.exam_date} • {booking.booked_hours} ساعة</p>
+                          </div>
+                          <div className="flex items-center gap-1 shrink-0">
+                            <button
+                              onClick={() => handleSetAttendanceStatus(booking.id, 'present')}
+                              disabled={updatingBooking === booking.id}
+                              title="حاضر"
+                              className={`p-1.5 rounded-lg border transition-colors ${
+                                booking.attendance_status === 'present'
+                                  ? 'bg-emerald-50 border-emerald-300 text-emerald-600'
+                                  : 'bg-white border-slate-200 text-slate-400'
+                              }`}
+                            >
+                              <Check size={12} />
+                            </button>
+                            <button
+                              onClick={() => handleSetAttendanceStatus(booking.id, 'absent')}
+                              disabled={updatingBooking === booking.id}
+                              title="غائب"
+                              className={`p-1.5 rounded-lg border transition-colors ${
+                                booking.attendance_status === 'absent'
+                                  ? 'bg-red-50 border-red-300 text-red-600'
+                                  : 'bg-white border-slate-200 text-slate-400'
+                              }`}
+                            >
+                              <X size={12} />
+                            </button>
+                            <button
+                              onClick={() => handleSetAttendanceStatus(booking.id, 'pending')}
+                              disabled={updatingBooking === booking.id}
+                              title="قيد الانتظار"
+                              className={`px-2 py-1 rounded-lg border text-[10px] font-bold transition-colors ${
+                                booking.attendance_status === 'pending' || !booking.attendance_status
+                                  ? 'bg-slate-200 border-slate-300 text-slate-700'
+                                  : 'bg-white border-slate-200 text-slate-400'
+                              }`}
+                            >
+                              انتظار
+                            </button>
+                          </div>
+                        </div>
+                        <NoteInputWithModal
+                          initialValue={booking.admin_notes || ''}
+                          onSave={(val) => handleUpdateNotes(booking.id, val)}
+                          placeholder="إضافة ملاحظات للحجز..."
+                          label="ملاحظة الإدارة على هذا الحجز"
+                          rows={1}
+                          inputClassName="bg-white border border-slate-200 rounded-xl"
+                        />
+                      </div>
+                    ))
+                  ) : (
+                    <p className="text-center text-slate-400 text-xs py-3 italic">لا توجد حجوزات مسجلة لهذا المراقب بعد.</p>
+                  )}
+                </div>
+              )}
+            </div>
+          );
+        })}
+        {filteredStudents.length === 0 && (
+          <div className="bg-white rounded-2xl border border-slate-100 p-8 text-center text-slate-400 text-sm">
+            لا توجد حسابات مطابقة للبحث.
+          </div>
+        )}
       </div>
 
-      <div className="bg-white rounded-3xl shadow-sm border border-slate-100 overflow-x-auto touch-pan-x">
-        <table className="w-full text-right min-w-[1100px] md:min-w-full">
+      {/* Desktop Table View */}
+      <div className="hidden md:block bg-white rounded-3xl shadow-sm border border-slate-100 overflow-x-auto">
+        <table className="w-full text-right">
           <thead>
             <tr className="bg-slate-50 text-slate-500 text-sm">
               <th className="px-6 py-4 font-medium">المراقب</th>

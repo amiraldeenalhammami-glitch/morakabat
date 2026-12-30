@@ -4,10 +4,17 @@ import { db } from '../firebase';
 import { useAuth } from '../contexts/AuthContext';
 import { AppSettings } from '../types';
 import { handleFirestoreError, OperationType } from '../utils/errorHandlers';
-import { Settings, Save, AlertCircle, CheckCircle, Loader2, Image as ImageIcon, Camera, Shield, UserMinus, UserPlus, Lock, Unlock, Users } from 'lucide-react';
+import { Settings, Save, AlertCircle, CheckCircle, Loader2, Image as ImageIcon, Camera, Shield, ShieldCheck, Eye, EyeOff, Clock, RefreshCw, UserMinus, UserPlus, Lock, Unlock, Users } from 'lucide-react';
 import { uploadToCloudinary } from '../utils/cloudinary';
 import { collection, query, where, getDocs } from 'firebase/firestore';
 import { compileAndPublishSchedule } from '../utils/publicSchedule';
+import {
+  DEFAULT_EXAM_TZ_OFFSET_MINUTES,
+  DEFAULT_OBSERVER_ROOM_MODE,
+  DEFAULT_OBSERVER_ROOM_UNLOCK_HOURS,
+  getObserverRoomWaitMessage,
+  syncAllSlotsSecurityData,
+} from '../utils/observerRoomSecurity';
 
 export default function AdminSettings() {
   const { profile, isSuperAdmin, isAdmin } = useAuth();
@@ -34,9 +41,13 @@ export default function AdminSettings() {
     global_settings_version: 0,
     developer_fb_link: '',
     distribution_unlock_hours: 6,
+    observer_room_unlock_hours: DEFAULT_OBSERVER_ROOM_UNLOCK_HOURS,
+    observer_room_visibility_mode: DEFAULT_OBSERVER_ROOM_MODE,
+    exam_timezone_offset_minutes: DEFAULT_EXAM_TZ_OFFSET_MINUTES,
   });
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
+  const [syncingSecurity, setSyncingSecurity] = useState(false);
   const [uploadingLogo, setUploadingLogo] = useState(false);
   const [message, setMessage] = useState<{ type: 'success' | 'error', text: string } | null>(null);
   const [timeLeft, setTimeLeft] = useState<string>('');
@@ -68,6 +79,9 @@ export default function AdminSettings() {
           global_settings_version: data.global_settings_version ?? 0,
           developer_fb_link: data.developer_fb_link ?? '',
           distribution_unlock_hours: data.distribution_unlock_hours ?? 6,
+          observer_room_unlock_hours: data.observer_room_unlock_hours ?? DEFAULT_OBSERVER_ROOM_UNLOCK_HOURS,
+          observer_room_visibility_mode: data.observer_room_visibility_mode ?? DEFAULT_OBSERVER_ROOM_MODE,
+          exam_timezone_offset_minutes: data.exam_timezone_offset_minutes ?? DEFAULT_EXAM_TZ_OFFSET_MINUTES,
         });
       }
       setLoading(false);
@@ -636,6 +650,170 @@ export default function AdminSettings() {
             <p className="text-xs text-slate-400 mt-2">
               تحديد متى يفتح زر "عرض القاعات" للطلاب في الواجهة العامة قبل موعد المادة (مثلاً: قبل 6 ساعات).
             </p>
+          </div>
+
+          {/* التحكم بإظهار أماكن وقاعات المراقبة للمراقبين (محروس من الخادم) */}
+          <div className="md:col-span-2 border-t border-slate-100 pt-6 space-y-5">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="flex items-start gap-3">
+                <div className="p-2.5 bg-indigo-50 text-indigo-600 rounded-2xl shrink-0">
+                  <ShieldCheck size={22} />
+                </div>
+                <div>
+                  <h3 className="text-base font-extrabold text-slate-900">التحكم بإظهار أماكن وقاعات المراقبة للمراقبين</h3>
+                  <p className="text-xs text-slate-500 mt-0.5 leading-relaxed">
+                    يطبق على جميع فئات المراقبين (طالب دراسات، موظف، أمين قاعة، دكتور مشرف) ومحروس مباشرةً من الخادم بتوقيت السيرفر الحقيقي، بينما تبقى القاعات مرئية دائماً للإدارة وموظف الامتحانات.
+                  </p>
+                </div>
+              </div>
+            </div>
+
+            {/* 3-Mode Instant Visibility Selector */}
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <button
+                type="button"
+                onClick={() => setSettings({ ...settings, observer_room_visibility_mode: 'auto' })}
+                className={`p-4 rounded-2xl border-2 text-right transition-all flex items-start gap-3 ${
+                  (settings.observer_room_visibility_mode || 'auto') === 'auto'
+                    ? 'border-indigo-600 bg-indigo-50/70 text-indigo-950 shadow-sm'
+                    : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
+                }`}
+              >
+                <Clock size={20} className={`shrink-0 mt-0.5 ${(settings.observer_room_visibility_mode || 'auto') === 'auto' ? 'text-indigo-600' : 'text-slate-400'}`} />
+                <div className="min-w-0">
+                  <p className="font-bold text-sm">تلقائي حسب الوقت</p>
+                  <p className="text-[11px] opacity-80 mt-0.5 leading-snug">يُعلن عن القاعة قبل الامتحان بالساعات المحددة فقط</p>
+                </div>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setSettings({ ...settings, observer_room_visibility_mode: 'show' })}
+                className={`p-4 rounded-2xl border-2 text-right transition-all flex items-start gap-3 ${
+                  settings.observer_room_visibility_mode === 'show'
+                    ? 'border-emerald-600 bg-emerald-50/70 text-emerald-950 shadow-sm'
+                    : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
+                }`}
+              >
+                <Eye size={20} className={`shrink-0 mt-0.5 ${settings.observer_room_visibility_mode === 'show' ? 'text-emerald-600' : 'text-slate-400'}`} />
+                <div className="min-w-0">
+                  <p className="font-bold text-sm">إظهار فوري للجميع</p>
+                  <p className="text-[11px] opacity-80 mt-0.5 leading-snug">إظهار قاعات المراقبة فوراً مع تجاوز الوقت</p>
+                </div>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setSettings({ ...settings, observer_room_visibility_mode: 'hide' })}
+                className={`p-4 rounded-2xl border-2 text-right transition-all flex items-start gap-3 ${
+                  settings.observer_room_visibility_mode === 'hide'
+                    ? 'border-amber-600 bg-amber-50/70 text-amber-950 shadow-sm'
+                    : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
+                }`}
+              >
+                <EyeOff size={20} className={`shrink-0 mt-0.5 ${settings.observer_room_visibility_mode === 'hide' ? 'text-amber-600' : 'text-slate-400'}`} />
+                <div className="min-w-0">
+                  <p className="font-bold text-sm">إخفاء فوري عن الجميع</p>
+                  <p className="text-[11px] opacity-80 mt-0.5 leading-snug">حجب أماكن المراقبة فوراً حتى لو حان الموعد</p>
+                </div>
+              </button>
+            </div>
+
+            {/* Hours + Timezone Controls */}
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4 bg-slate-50 p-4 sm:p-5 rounded-3xl border border-slate-100">
+              <div>
+                <label className="block text-sm font-bold text-slate-700 mb-2">
+                  إظهار مكان المراقبة قبل الامتحان بـ (ساعة)
+                </label>
+                <div className="flex items-center gap-3">
+                  <input
+                    type="number"
+                    min="0"
+                    max="720"
+                    value={settings.observer_room_unlock_hours ?? DEFAULT_OBSERVER_ROOM_UNLOCK_HOURS}
+                    onChange={(e) => {
+                      const val = parseInt(e.target.value, 10);
+                      setSettings({
+                        ...settings,
+                        observer_room_unlock_hours: isNaN(val) ? 0 : Math.max(0, Math.min(720, val)),
+                      });
+                    }}
+                    className="w-full px-4 py-3 bg-white border border-slate-200 rounded-2xl focus:ring-2 focus:ring-indigo-500 outline-none font-bold text-slate-900"
+                  />
+                  <span className="text-slate-500 font-bold shrink-0">ساعة</span>
+                </div>
+                <p className="text-[11px] text-slate-400 mt-1.5">القيمة الافتراضية: ساعتان (2) قبل موعد بدء المادة.</p>
+              </div>
+
+              <div>
+                <label className="block text-sm font-bold text-slate-700 mb-2">
+                  التوقيت المرجعي للامتحانات
+                </label>
+                <select
+                  value={settings.exam_timezone_offset_minutes ?? DEFAULT_EXAM_TZ_OFFSET_MINUTES}
+                  onChange={(e) => setSettings({ ...settings, exam_timezone_offset_minutes: parseInt(e.target.value, 10) })}
+                  className="w-full px-4 py-3 bg-white border border-slate-200 rounded-2xl focus:ring-2 focus:ring-indigo-500 outline-none font-bold text-slate-900"
+                >
+                  <option value={180}>توقيت دمشق / الرياض / عمّان (UTC+3)</option>
+                  <option value={120}>توقيت القاهرة / القدس / بيروت (UTC+2)</option>
+                  <option value={240}>توقيت الخليج / الإمارات (UTC+4)</option>
+                  <option value={60}>توقيت المغرب / الجزائر / تونس (UTC+1)</option>
+                  <option value={0}>التوقيت العالمي (UTC+0)</option>
+                </select>
+                <p className="text-[11px] text-slate-400 mt-1.5">يُستخدم لحساب وقت فتح القاعة عالمياً دون التأثر بساعة جهاز المراقب.</p>
+              </div>
+
+              {/* Live Static Arabic Message Preview */}
+              <div className="md:col-span-2 bg-white border border-amber-200 rounded-2xl p-4 flex items-start gap-3">
+                <Lock size={18} className="text-amber-600 shrink-0 mt-0.5" />
+                <div className="min-w-0">
+                  <span className="text-[11px] font-bold text-amber-700 block mb-0.5">معاينة الرسالة التي ستظهر للمراقب قبل الإعلان:</span>
+                  <p className="text-xs sm:text-sm font-bold text-slate-800 leading-relaxed break-words">
+                    {settings.observer_room_visibility_mode === 'show'
+                      ? 'وضع الإظهار الفوري مفعل — ستظهر القاعة المخصصة مباشرةً لكل مراقب.'
+                      : getObserverRoomWaitMessage(
+                          settings.observer_room_visibility_mode || 'auto',
+                          settings.observer_room_unlock_hours ?? DEFAULT_OBSERVER_ROOM_UNLOCK_HOURS
+                        )}
+                  </p>
+                </div>
+              </div>
+            </div>
+
+            {/* Non-destructive Security Sync Action */}
+            <div className="bg-indigo-50/60 border border-indigo-100 rounded-3xl p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+              <div className="space-y-1 min-w-0">
+                <p className="text-sm font-extrabold text-indigo-950">تفعيل وتزامن الفصل الأمني للقاعات</p>
+                <p className="text-xs text-indigo-800/80 leading-relaxed">
+                  ينقل إعدادات القاعات إلى الخزينة المحمية للإدارة فقط، ويولّد تعيينات المراقبين المحروسة بتوقيت السيرفر لجميع المواد والحجوزات القائمة بأمان تام دون حذف أي سجل.
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={syncingSecurity || saving}
+                onClick={async () => {
+                  setSyncingSecurity(true);
+                  setMessage(null);
+                  try {
+                    const { slotsCount, assignmentsCount } = await syncAllSlotsSecurityData(settings);
+                    await compileAndPublishSchedule();
+                    setMessage({
+                      type: 'success',
+                      text: `تم تفعيل الفصل الأمني ومزامنة ${slotsCount} مادة و ${assignmentsCount} تعيين مراقب بنجاح!`,
+                    });
+                  } catch (err: any) {
+                    console.error('Security sync error:', err);
+                    setMessage({ type: 'error', text: err?.message || 'حدث خطأ أثناء تزامن بيانات القاعات.' });
+                  } finally {
+                    setSyncingSecurity(false);
+                  }
+                }}
+                className="w-full sm:w-auto px-5 py-3 bg-indigo-600 hover:bg-indigo-700 text-white rounded-2xl font-bold text-xs sm:text-sm flex items-center justify-center gap-2 transition-all shadow-sm disabled:opacity-50 shrink-0"
+              >
+                {syncingSecurity ? <Loader2 size={16} className="animate-spin" /> : <RefreshCw size={16} />}
+                <span>{syncingSecurity ? 'جاري التزامن...' : 'مزامنة وتأمين القاعات الآن'}</span>
+              </button>
+            </div>
           </div>
 
           {/* رابط مبرمج النظام (للسوبر أدمن فقط) */}

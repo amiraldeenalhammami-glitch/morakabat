@@ -28,6 +28,44 @@ export interface RoomRange {
   to: number;
 }
 
+export type ObserverRoomVisibilityMode = 'auto' | 'show' | 'hide';
+
+export interface SlotRoomsConfig {
+  slot_id?: string;
+  location?: string;
+  observers_per_room?: number;
+  has_studios?: boolean;
+  studios_from?: number;
+  studios_to?: number;
+  has_lobbies?: boolean;
+  lobbies_from?: number;
+  lobbies_to?: number;
+  has_basements?: boolean;
+  basements_from?: number;
+  basements_to?: number;
+  has_halls?: boolean;
+  halls_from?: number;
+  halls_to?: number;
+  has_expansions?: boolean;
+  expansions_from?: number;
+  expansions_to?: number;
+  room_ranges?: RoomRange[];
+  updated_at?: any;
+}
+
+export interface ObserverAssignment {
+  id?: string;
+  slot_id: string;
+  student_id: string;
+  room_name: string;
+  updated_at?: any;
+}
+
+export interface SlotStats {
+  count: number;
+  updated_at?: any;
+}
+
 export interface ExamSlot {
   id: string;
   course_name: string;
@@ -40,9 +78,10 @@ export interface ExamSlot {
   location?: string;
   academic_year: 1 | 2 | 3 | 4 | 5 | 6 | 7;
   duration_hours?: number; // Duration of exam in hours (e.g. 1, 2, 3, 4, 5)
+  exam_start_at?: any; // Firestore UTC Timestamp for server-side unlock checks
   isDeleted?: boolean;
 
-  // New rooms config fields
+  // Room config fields (stored in admin-only slot_rooms after security sync; kept optional for legacy fallback)
   observers_per_room?: number;
   has_studios?: boolean;
   studios_from?: number;
@@ -100,6 +139,9 @@ export interface AppSettings {
   global_settings_version?: number;
   developer_fb_link?: string;
   distribution_unlock_hours?: number;
+  observer_room_unlock_hours?: number;
+  observer_room_visibility_mode?: ObserverRoomVisibilityMode;
+  exam_timezone_offset_minutes?: number;
 }
 
 export interface StudentExamResult {

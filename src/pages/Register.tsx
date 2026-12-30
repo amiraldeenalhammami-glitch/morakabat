@@ -176,8 +176,8 @@ export default function Register() {
   };
 
   return (
-    <div className="min-h-screen flex items-center justify-center bg-slate-50 p-4 py-12">
-      <div className="max-w-2xl w-full bg-white rounded-3xl shadow-xl p-8">
+    <div className="min-h-screen w-full overflow-y-auto flex flex-col items-center justify-start bg-slate-50 p-4 py-12">
+      <div className="my-auto max-w-2xl w-full bg-white rounded-3xl shadow-xl p-8">
         <div className="flex flex-col items-center mb-8">
           <Logo className="w-16 h-16" showText={false} />
           <h1 className="text-3xl font-bold text-indigo-600 mt-4">إنشاء حساب جديد</h1>

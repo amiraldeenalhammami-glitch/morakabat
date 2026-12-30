@@ -9,13 +9,24 @@ service cloud.firestore {
     // Fields: name, email, phone, university_id, department, role, photo, student_card_image, required_hours
     //
     // Collection: exam_slots
-    // Fields: course_name, exam_date, start_time, end_time, session_type, required_invigilators, location
+    // Fields: course_name, exam_date, start_time, end_time, session_type, required_invigilators, academic_year, exam_start_at (UTC Timestamp)
     //
-    // Collection: bookings
+    // Collection: slot_rooms (Admin & Exam Officer ONLY)
+    // Fields: slot_id, location, observers_per_room, room_ranges, has_studios, ..., updated_at
+    //
+    // Collection: observer_assignments (Server-time gated per observer)
+    // Doc ID: {slotId}_{studentId}
+    // Fields: slot_id, student_id, room_name, updated_at
+    //
+    // Collection: slot_stats (Public occupancy count only)
+    // Doc ID: {slotId}
+    // Fields: count, updated_at
+    //
+    // Collection: bookings (Owner & Admin/Exam Officer only)
     // Fields: student_id, slot_id, booked_hours, student_name, course_name, exam_date
     //
     // Collection: settings
-    // Fields: registration_open, registration_start, registration_end
+    // Fields: registration_open, registration_start, registration_end, observer_room_unlock_hours, observer_room_visibility_mode, exam_timezone_offset_minutes
     //
     // ===============================================================
 
@@ -26,6 +37,10 @@ service cloud.firestore {
       return request.auth != null;
     }
 
+    function isValidId(id) {
+      return id is string && id.size() > 0 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
     function isOwner(userId) {
       return isAuthenticated() && request.auth.uid == userId;
     }
@@ -34,7 +49,7 @@ service cloud.firestore {
       return isAuthenticated() &&
         (request.auth.uid == "44tKjSuzLiM8bjP5Ot4a51sQuH33" ||
          (request.auth.token != null && 'email' in request.auth.token && request.auth.token.email == "amiraldeenalhammami@ab3adacademy.com") ||
-         (exists(/databases/$(database)/documents/users/$(request.auth.uid)) && 
+         (exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
           get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'admin'));
     }
 
@@ -46,8 +61,12 @@ service cloud.firestore {
 
     function isExamOfficer() {
       return isAuthenticated() &&
-        (exists(/databases/$(database)/documents/users/$(request.auth.uid)) && 
+        (exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
          get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'exam_officer');
+    }
+
+    function isStaff() {
+      return isAdmin() || isExamOfficer();
     }
 
     function isValidUser(data) {
@@ -61,26 +80,43 @@ service cloud.firestore {
       return data.keys().hasAll(requiredFields) &&
              data.course_name is string && data.course_name.size() > 0 &&
              (data.required_invigilators is int || data.required_invigilators is float) && data.required_invigilators > 0 &&
-             data.academic_year is int && data.academic_year >= 1 && data.academic_year <= 5;
+             data.academic_year is int && data.academic_year >= 1 && data.academic_year <= 7 &&
+             (!('exam_start_at' in data) || data.exam_start_at is timestamp);
     }
 
     function isValidBooking(data) {
       let requiredFields = ['student_id', 'slot_id', 'booked_hours', 'student_name', 'course_name', 'exam_date'];
       return data.keys().hasAll(requiredFields) &&
-             (data.student_id == request.auth.uid || isAdmin());
+             (data.student_id == request.auth.uid || isStaff());
+    }
+
+    function isValidObserverAssignment(data) {
+      let requiredFields = ['slot_id', 'student_id', 'room_name'];
+      return data.keys().hasAll(requiredFields) &&
+             data.slot_id is string && data.slot_id.size() > 0 && data.slot_id.size() <= 128 &&
+             data.student_id is string && data.student_id.size() > 0 && data.student_id.size() <= 128 &&
+             data.room_name is string && data.room_name.size() > 0 && data.room_name.size() <= 200;
     }
 
     function isValidSettings(data) {
       return (!('registration_open' in data) || data.registration_open is bool) &&
              (!('default_required_hours' in data) || (data.default_required_hours is int || data.default_required_hours is float)) &&
              (!('distribution_unlock_hours' in data) || (data.distribution_unlock_hours is int || data.distribution_unlock_hours is float)) &&
-             (!('show_public_results' in data) || data.show_public_results is bool);
+             (!('show_public_results' in data) || data.show_public_results is bool) &&
+             (!('observer_room_unlock_hours' in data) ||
+               ((data.observer_room_unlock_hours is int || data.observer_room_unlock_hours is float) &&
+                data.observer_room_unlock_hours >= 0 && data.observer_room_unlock_hours <= 720)) &&
+             (!('observer_room_visibility_mode' in data) ||
+               data.observer_room_visibility_mode in ['auto', 'show', 'hide']) &&
+             (!('exam_timezone_offset_minutes' in data) ||
+               ((data.exam_timezone_offset_minutes is int || data.exam_timezone_offset_minutes is float) &&
+                data.exam_timezone_offset_minutes >= -720 && data.exam_timezone_offset_minutes <= 840));
     }
 
     function areProfilesLocked() {
       let settingsPath = /databases/$(database)/documents/settings/global;
-      return exists(settingsPath) && 
-             ('profiles_locked' in get(settingsPath).data) && 
+      return exists(settingsPath) &&
+             ('profiles_locked' in get(settingsPath).data) &&
              get(settingsPath).data.profiles_locked == true;
     }
 
@@ -98,38 +134,101 @@ service cloud.firestore {
       return !exists(settingsPath) || get(settingsPath).data.registration_open == true;
     }
 
+    /**
+     * Authoritative Server-Side Room Reveal Gate.
+     * Compares Google Cloud Firestore server time (`request.time`) directly against
+     * the live `exam_start_at` UTC Timestamp on `/exam_slots/{slotId}` and the
+     * admin-controlled settings on `/settings/global`.
+     * - 'show' => immediately unlocked for the owning observer
+     * - 'hide' => strictly locked for all observers
+     * - 'auto' => unlocked only when request.time >= exam_start_at - unlockHours
+     * Fails closed if `exam_start_at` is missing or invalid.
+     */
+    function isRoomUnlocked(slotId) {
+      let settingsPath = /databases/$(database)/documents/settings/global;
+      let slotPath = /databases/$(database)/documents/exam_slots/$(slotId);
+      let hasSettings = exists(settingsPath);
+      let mode = hasSettings && ('observer_room_visibility_mode' in get(settingsPath).data)
+        ? get(settingsPath).data.observer_room_visibility_mode
+        : 'auto';
+      let unlockHours = hasSettings && ('observer_room_unlock_hours' in get(settingsPath).data)
+        ? get(settingsPath).data.observer_room_unlock_hours
+        : 2;
+      return mode == 'show' ||
+        (mode == 'auto' &&
+         exists(slotPath) &&
+         ('exam_start_at' in get(slotPath).data) &&
+         get(slotPath).data.exam_start_at is timestamp &&
+         request.time.toMillis() >= get(slotPath).data.exam_start_at.toMillis() - (unlockHours * 3600000));
+    }
+
     // ===============================================================
     // Rules
     // ===============================================================
 
     match /users/{userId} {
       allow read: if isAuthenticated();
-      allow create: if isAuthenticated() && userId == request.auth.uid && request.resource.data.role == 'student';
-      allow update: if isAuthenticated() && (userId == request.auth.uid || isAdmin()) && 
-                    (request.resource.data.role == resource.data.role || 
-                     isSuperAdmin() || 
+      allow create: if isValidId(userId) && isAuthenticated() && userId == request.auth.uid && request.resource.data.role == 'student';
+      allow update: if isValidId(userId) && isAuthenticated() && (userId == request.auth.uid || isAdmin()) &&
+                    (request.resource.data.role == resource.data.role ||
+                     isSuperAdmin() ||
                      (isAdmin() && request.resource.data.role in ['student', 'exam_officer'] && resource.data.role in ['student', 'exam_officer'])) &&
                     (!areProfilesLocked() || isAdmin() || userId != request.auth.uid);
-      allow delete: if isAdmin();
+      allow delete: if isValidId(userId) && isAdmin();
     }
 
     match /exam_slots/{slotId} {
       allow read: if true;
-      allow create, update, delete: if isAdmin() || isExamOfficer();
+      allow create, update, delete: if isValidId(slotId) && isStaff();
     }
 
+    // Admin & Exam Officer ONLY: holds room ranges, studio/hall numbers, observers_per_room, and location
+    match /slot_rooms/{slotId} {
+      allow list: if isStaff();
+      allow get: if isValidId(slotId) && isStaff();
+      allow create, update, delete: if isValidId(slotId) && isStaff();
+    }
+
+    // Server-time gated observer room assignment (zero network leak before reveal window)
+    match /observer_assignments/{assignmentId} {
+      allow list: if isStaff();
+      allow get: if isValidId(assignmentId) && isAuthenticated() && (
+        isStaff() ||
+        (resource.data.student_id == request.auth.uid && isRoomUnlocked(resource.data.slot_id))
+      );
+      allow create, update: if isValidId(assignmentId) && isStaff() && isValidObserverAssignment(request.resource.data);
+      allow delete: if isValidId(assignmentId) && isStaff();
+    }
+
+    // Public numeric booking count per slot (no names, no queue positions, no room details)
+    match /slot_stats/{slotId} {
+      allow list: if true;
+      allow get: if isValidId(slotId);
+      allow create, delete: if isValidId(slotId) && isStaff();
+      allow update: if isValidId(slotId) && (
+        isStaff() ||
+        (isAuthenticated() && isRegistrationOpen() &&
+         request.resource.data.diff(resource.data).affectedKeys().hasOnly(['count']) &&
+         request.resource.data.count is int &&
+         request.resource.data.count >= 0 &&
+         (request.resource.data.count == resource.data.count + 1 ||
+          request.resource.data.count == resource.data.count - 1))
+      );
+    }
+
+    // Hardened: observers can ONLY read their own bookings (prevents deducing room from peers' bookings/timestamps)
     match /bookings/{bookingId} {
-      allow read: if isAuthenticated();
-      allow create: if isAuthenticated() && (isAdmin() || (request.resource.data.student_id == request.auth.uid && isRegistrationOpen()));
-      allow update: if isAdmin();
-      allow delete: if isAuthenticated() && (isAdmin() || (resource.data.student_id == request.auth.uid && isRegistrationOpen()));
+      allow read: if isAuthenticated() && (isStaff() || resource.data.student_id == request.auth.uid);
+      allow create: if isValidId(bookingId) && isAuthenticated() && (isStaff() || (request.resource.data.student_id == request.auth.uid && isRegistrationOpen()));
+      allow update: if isValidId(bookingId) && isStaff();
+      allow delete: if isValidId(bookingId) && isAuthenticated() && (isStaff() || (resource.data.student_id == request.auth.uid && isRegistrationOpen()));
     }
 
     match /settings/{settingId} {
       allow read: if true;
       allow create: if isSuperAdmin() && isValidSettings(request.resource.data);
-      allow update: if (isAdmin() || isExamOfficer()) && isValidSettings(request.resource.data) &&
-                    (!('reset_password' in request.resource.data) || 
+      allow update: if isStaff() && isValidSettings(request.resource.data) &&
+                    (!('reset_password' in request.resource.data) ||
                      !('reset_password' in resource.data) ||
                      request.resource.data.reset_password == resource.data.reset_password ||
                      isSuperAdmin());
@@ -145,14 +244,14 @@ service cloud.firestore {
     match /otps/{email} {
       allow read, write: if false;
     }
-    
+
     match /test/connection {
       allow read: if true;
     }
 
     match /publicSchedule/{docId} {
       allow read: if true;
-      allow write: if isAdmin() || isExamOfficer();
+      allow write: if isStaff();
     }
   }
 }

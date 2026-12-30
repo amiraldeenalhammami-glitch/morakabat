@@ -2,25 +2,40 @@ import React, { useEffect, useState } from 'react';
 import { collection, onSnapshot, addDoc, deleteDoc, doc, updateDoc, getDoc, query, where } from 'firebase/firestore';
 import { db } from '../firebase';
 import { useAuth } from '../contexts/AuthContext';
-import { ExamSlot, Booking, AppSettings, UserProfile, RoomRange } from '../types';
+import { ExamSlot, Booking, AppSettings, UserProfile, RoomRange, SlotRoomsConfig } from '../types';
 import { handleFirestoreError, OperationType } from '../utils/errorHandlers';
-import { Plus, Trash2, Edit2, X, Check, Calendar, Clock, MapPin, Users, Loader2, User, Download, Shield, AlertCircle, Sparkles, Upload, ChevronDown, HelpCircle } from 'lucide-react';
+import { Plus, Trash2, Edit2, X, Check, Calendar, Clock, MapPin, Users, Loader2, User, Download, Shield, AlertCircle, Sparkles, Upload, ChevronDown, HelpCircle, RefreshCw } from 'lucide-react';
 import SecurityConfirmModal from '../components/SecurityConfirmModal';
 import { getSlotRooms, getObserverRoom } from '../utils/roomUtils';
 import { parseCSVToSlots } from '../utils/csvParser';
 import { parseCSVToStudentDistribution } from '../utils/studentDistributionParser';
 import { parseCSVToStudentResults } from '../utils/studentResultsParser';
 import { compileAndPublishSchedule } from '../utils/publicSchedule';
+import {
+  extractRoomConfig,
+  getEffectiveTzOffset,
+  mergeSlotWithRooms,
+  stripRoomConfigFields,
+  syncSlotSecurityData,
+  toExamStartTimestamp,
+} from '../utils/observerRoomSecurity';
 
 export default function AdminSlots() {
   const { user, profile } = useAuth();
-  const [slots, setSlots] = useState<ExamSlot[]>([]);
+  const [rawSlots, setRawSlots] = useState<ExamSlot[]>([]);
+  const [roomConfigs, setRoomConfigs] = useState<Record<string, SlotRoomsConfig>>({});
   const [bookings, setBookings] = useState<Booking[]>([]);
   const [students, setStudents] = useState<UserProfile[]>([]);
   const [loading, setLoading] = useState(true);
   const [isSaving, setIsSaving] = useState(false);
+  const [syncingSlotId, setSyncingSlotId] = useState<string | null>(null);
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [editingSlot, setEditingSlot] = useState<ExamSlot | null>(null);
+
+  const slots = React.useMemo(
+    () => rawSlots.map(s => mergeSlotWithRooms(s, roomConfigs[s.id])),
+    [rawSlots, roomConfigs]
+  );
   const [expandedYear, setExpandedYear] = useState<number | null>(1);
   const [globalSettings, setGlobalSettings] = useState<AppSettings | null>(null);
   const [expandedSlotRooms, setExpandedSlotRooms] = useState<string | null>(null);
@@ -93,9 +108,19 @@ export default function AdminSlots() {
     if (!user?.uid) return;
 
     const unsubscribeSlots = onSnapshot(collection(db, 'exam_slots'), (snapshot) => {
-      setSlots(snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as ExamSlot)));
+      setRawSlots(snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as ExamSlot)));
     }, (error) => {
       handleFirestoreError(error, OperationType.GET, 'exam_slots');
+    });
+
+    const unsubscribeRoomConfigs = onSnapshot(collection(db, 'slot_rooms'), (snapshot) => {
+      const map: Record<string, SlotRoomsConfig> = {};
+      snapshot.docs.forEach(d => {
+        map[d.id] = d.data() as SlotRoomsConfig;
+      });
+      setRoomConfigs(map);
+    }, (error) => {
+      console.warn('Could not load slot_rooms:', error);
     });
 
     const unsubscribeBookings = onSnapshot(collection(db, 'bookings'), (snapshot) => {
@@ -116,6 +141,7 @@ export default function AdminSlots() {
 
     return () => {
       unsubscribeSlots();
+      unsubscribeRoomConfigs();
       unsubscribeBookings();
       unsubscribeUsers();
     };
@@ -314,8 +340,24 @@ export default function AdminSlots() {
         required_invigilators: reqInvigilators,
         current_invigilators: editingSlot?.current_invigilators || 0
       };
+      const roomConfig = extractRoomConfig(data);
+      const publicSlotData = stripRoomConfigFields(data);
+      const examStartTs = toExamStartTimestamp(
+        data.exam_date,
+        data.start_time,
+        getEffectiveTzOffset(globalSettings)
+      );
+      if (examStartTs) {
+        (publicSlotData as any).exam_start_at = examStartTs;
+      }
+
+      let targetSlotId = '';
+      let targetSlotBookings: Booking[] = [];
+
       if (editingSlot) {
-        await updateDoc(doc(db, 'exam_slots', editingSlot.id), data);
+        targetSlotId = editingSlot.id;
+        targetSlotBookings = bookings.filter(b => b.slot_id === editingSlot.id);
+        await updateDoc(doc(db, 'exam_slots', editingSlot.id), publicSlotData);
       } else {
         // Check if there is an existing deleted slot with the same course_name and academic_year
         const existingDeletedSlot = slots.find(s => 
@@ -325,9 +367,11 @@ export default function AdminSlots() {
         );
 
         if (existingDeletedSlot) {
+          targetSlotId = existingDeletedSlot.id;
           // Found a deleted slot! Let's restore it.
           // But first, process its bookings to ensure conditional auto-remapping based on quota
           const slotBookingsToProcess = bookings.filter(b => b.slot_id === existingDeletedSlot.id);
+          const remainingBookings: Booking[] = [];
           
           for (const booking of slotBookingsToProcess) {
             const student = students.find(u => u.uid === booking.student_id);
@@ -354,22 +398,42 @@ export default function AdminSlots() {
               if (booking.booked_hours !== newSlotHours) {
                 await updateDoc(doc(db, 'bookings', booking.id), { booked_hours: newSlotHours });
               }
+              remainingBookings.push({ ...booking, booked_hours: newSlotHours });
             }
           }
+          targetSlotBookings = remainingBookings;
 
           // Now update the slot document to restore it
           await updateDoc(doc(db, 'exam_slots', existingDeletedSlot.id), {
-            ...data,
+            ...publicSlotData,
             isDeleted: false
           });
         } else {
-          // Add as a new slot document
-          await addDoc(collection(db, 'exam_slots'), {
-            ...data,
+          // Add as a new slot document (without leaking room configs)
+          const createdRef = await addDoc(collection(db, 'exam_slots'), {
+            ...publicSlotData,
+            current_invigilators: 0,
             isDeleted: false
           });
+          targetSlotId = createdRef.id;
+          targetSlotBookings = [];
         }
       }
+
+      // Immediately sync admin-only slot_rooms, exam_start_at, slot_stats, and server-gated observer_assignments
+      try {
+        await syncSlotSecurityData({
+          slotId: targetSlotId,
+          slot: { ...(publicSlotData as any), id: targetSlotId } as ExamSlot,
+          roomConfig,
+          slotBookings: targetSlotBookings,
+          settings: globalSettings,
+          stripLegacyFromExamSlot: true,
+        });
+      } catch (syncErr) {
+        console.error('Failed to sync slot security data:', syncErr);
+      }
+
       try {
         await compileAndPublishSchedule();
       } catch (compileErr) {
@@ -775,8 +839,12 @@ export default function AdminSlots() {
             }
           }
 
-          // Restore slot
-          await updateDoc(doc(db, 'exam_slots', existingDeletedSlot.id), {
+          const examStartTs = toExamStartTimestamp(
+            s.exam_date,
+            s.start_time,
+            getEffectiveTzOffset(globalSettings)
+          );
+          const restoredPayload: Record<string, any> = {
             course_name: s.course_name,
             academic_year: s.academic_year,
             exam_date: s.exam_date,
@@ -784,11 +852,37 @@ export default function AdminSlots() {
             end_time: s.end_time,
             session_type: s.session_type,
             duration_hours: s.duration_hours || 2,
-            isDeleted: false
-          });
+            isDeleted: false,
+          };
+          if (examStartTs) restoredPayload.exam_start_at = examStartTs;
+
+          // Restore slot
+          await updateDoc(doc(db, 'exam_slots', existingDeletedSlot.id), restoredPayload);
+
+          // Sync existing room config & assignments for restored slot
+          try {
+            const keptBookings = bookings.filter(
+              b => b.slot_id === existingDeletedSlot.id &&
+              slotBookingsToProcess.some(p => p.id === b.id)
+            );
+            await syncSlotSecurityData({
+              slotId: existingDeletedSlot.id,
+              slot: { ...existingDeletedSlot, ...restoredPayload } as ExamSlot,
+              roomConfig: roomConfigs[existingDeletedSlot.id] || extractRoomConfig(existingDeletedSlot),
+              slotBookings: keptBookings,
+              settings: globalSettings,
+              stripLegacyFromExamSlot: true,
+            });
+          } catch (syncErr) {
+            console.error('Failed to sync restored slot security data:', syncErr);
+          }
         } else {
-          // Just add normally
-          await addDoc(collection(db, 'exam_slots'), {
+          const examStartTs = toExamStartTimestamp(
+            s.exam_date,
+            s.start_time,
+            getEffectiveTzOffset(globalSettings)
+          );
+          const newSlotPayload: Record<string, any> = {
             course_name: s.course_name,
             academic_year: s.academic_year,
             exam_date: s.exam_date,
@@ -797,26 +891,24 @@ export default function AdminSlots() {
             session_type: s.session_type,
             duration_hours: s.duration_hours || 2,
             required_invigilators: 2, // Default
-            observers_per_room: 3, // Default
-            location: '',
             current_invigilators: 0,
-            has_studios: false,
-            studios_from: 1,
-            studios_to: 8,
-            has_lobbies: false,
-            lobbies_from: 1,
-            lobbies_to: 3,
-            has_basements: false,
-            basements_from: 1,
-            basements_to: 3,
-            has_halls: false,
-            halls_from: 1,
-            halls_to: 2,
-            has_expansions: false,
-            expansions_from: 1,
-            expansions_to: 6,
-            isDeleted: false
-          });
+            isDeleted: false,
+          };
+          if (examStartTs) newSlotPayload.exam_start_at = examStartTs;
+
+          const createdRef = await addDoc(collection(db, 'exam_slots'), newSlotPayload);
+          try {
+            await syncSlotSecurityData({
+              slotId: createdRef.id,
+              slot: { ...newSlotPayload, id: createdRef.id } as ExamSlot,
+              roomConfig: extractRoomConfig({ observers_per_room: 3, location: '' }),
+              slotBookings: [],
+              settings: globalSettings,
+              stripLegacyFromExamSlot: true,
+            });
+          } catch (syncErr) {
+            console.error('Failed to sync imported slot security data:', syncErr);
+          }
         }
       }
       try {
@@ -1116,8 +1208,185 @@ export default function AdminSlots() {
                       <p>لا توجد مواد مضافة لهذه السنة بعد</p>
                     </div>
                   ) : (
-                    <div className="overflow-x-auto touch-pan-x">
-                      <table className="w-full text-right text-sm md:text-base min-w-[850px] md:min-w-full">
+                    <>
+                      {/* Mobile Smart Cards View */}
+                      <div className="md:hidden space-y-3">
+                        {yearSlots.map((slot) => {
+                          const slotBookings = bookings.filter(b => b.slot_id === slot.id);
+                          const current = slotBookings.length;
+                          const required = slot.required_invigilators;
+                          const isFull = current >= required;
+                          const sortedBookings = [...slotBookings].sort((a, b) => {
+                            const timeA = a.createdAt ? new Date(a.createdAt).getTime() : 0;
+                            const timeB = b.createdAt ? new Date(b.createdAt).getTime() : 0;
+                            if (timeA !== timeB) return timeA - timeB;
+                            return a.id.localeCompare(b.id);
+                          });
+                          const rooms = getSlotRooms(slot);
+                          const roomsList = rooms.length > 0 ? rooms : ['القاعة العامة'];
+
+                          return (
+                            <div
+                              key={slot.id}
+                              className={`rounded-2xl border p-4 space-y-3 ${
+                                isFull ? 'bg-green-50/60 border-green-200' : 'bg-slate-50/50 border-slate-200'
+                              }`}
+                            >
+                              <div className="flex items-start justify-between gap-2">
+                                <div className="min-w-0 flex-1">
+                                  <div className="flex flex-wrap items-center gap-1.5">
+                                    <p className="font-bold text-slate-900 text-sm break-words leading-snug">{slot.course_name}</p>
+                                    {isFull && <span className="text-[10px] bg-green-600 text-white px-2 py-0.5 rounded-full shrink-0">مكتمل</span>}
+                                  </div>
+                                  <div className="flex flex-wrap items-center gap-2 mt-1.5 text-xs text-slate-600">
+                                    <span className={`text-[10px] px-2 py-0.5 rounded-full font-bold ${slot.session_type === 'morning' ? 'bg-amber-50 text-amber-600' : 'bg-indigo-50 text-indigo-600'}`}>
+                                      {slot.session_type === 'morning' ? 'صباحي' : 'مسائي'}
+                                    </span>
+                                    <span className="flex items-center gap-1"><Calendar size={12} /> {slot.exam_date}</span>
+                                    <span className="flex items-center gap-1"><Clock size={12} /> {slot.start_time} - {slot.end_time}</span>
+                                  </div>
+                                </div>
+                                <div className="flex items-center gap-1 shrink-0">
+                                  <button onClick={() => openEdit(slot)} className="p-2 text-indigo-600 bg-white border border-slate-200 hover:bg-indigo-50 rounded-xl transition-colors" title="تعديل">
+                                    <Edit2 size={15} />
+                                  </button>
+                                  <button
+                                    onClick={() => requestSecurityConfirm(
+                                      () => handleDelete(slot.id),
+                                      'حذف مادة',
+                                      `يرجى إدخال كلمة المرور الموحدة لتأكيد حذف مادة: ${slot.course_name}`
+                                    )}
+                                    className="p-2 text-red-600 bg-white border border-slate-200 hover:bg-red-50 rounded-xl transition-colors"
+                                    title="حذف"
+                                  >
+                                    <Trash2 size={15} />
+                                  </button>
+                                </div>
+                              </div>
+
+                              {/* Occupancy */}
+                              <div className="space-y-1.5">
+                                <div className="flex justify-between text-xs">
+                                  <span className="text-slate-500 font-medium">الحجوزات</span>
+                                  <span className={isFull ? 'text-green-700 font-bold' : 'text-slate-700 font-bold'}>{current} / {required}</span>
+                                </div>
+                                <div className="w-full h-1.5 bg-slate-200 rounded-full overflow-hidden">
+                                  <div
+                                    className={`h-full transition-all ${isFull ? 'bg-green-500' : 'bg-indigo-500'}`}
+                                    style={{ width: `${Math.min((current / required) * 100, 100)}%` }}
+                                  />
+                                </div>
+                              </div>
+
+                              {/* Toggle Room Details */}
+                              <button
+                                onClick={() => setExpandedSlotRooms(expandedSlotRooms === slot.id ? null : slot.id)}
+                                className="w-full py-2 px-3 bg-white border border-indigo-200 text-indigo-700 rounded-xl text-xs font-bold hover:bg-indigo-50 transition-colors"
+                              >
+                                {expandedSlotRooms === slot.id ? 'إخفاء تفاصيل القاعات والحضور' : 'تفاصيل القاعات والحضور'}
+                              </button>
+
+                              {expandedSlotRooms === slot.id && (
+                                <div className="bg-white rounded-xl p-3 border border-slate-200 space-y-3">
+                                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-2.5">
+                                    <span className="text-xs font-bold text-slate-700">توزيع المراقبين ({slot.observers_per_room ?? 3}/قاعة)</span>
+                                    <button
+                                      type="button"
+                                      disabled={syncingSlotId === slot.id}
+                                      onClick={async () => {
+                                        setSyncingSlotId(slot.id);
+                                        try {
+                                          await syncSlotSecurityData({
+                                            slotId: slot.id,
+                                            slot,
+                                            roomConfig: roomConfigs[slot.id] || extractRoomConfig(slot),
+                                            slotBookings,
+                                            settings: globalSettings,
+                                            stripLegacyFromExamSlot: true,
+                                          });
+                                        } catch (err) {
+                                          console.error('Failed to sync slot room assignments:', err);
+                                          alert('تعذر تحديث توزيع القاعات لهذه المادة.');
+                                        } finally {
+                                          setSyncingSlotId(null);
+                                        }
+                                      }}
+                                      className="inline-flex items-center gap-1 px-2.5 py-1.5 bg-indigo-50 text-indigo-700 border border-indigo-200 rounded-lg text-[11px] font-bold disabled:opacity-50"
+                                    >
+                                      {syncingSlotId === slot.id ? <Loader2 size={12} className="animate-spin" /> : <RefreshCw size={12} />}
+                                      <span>تحديث وتزامن التوزيع</span>
+                                    </button>
+                                  </div>
+
+                                  <div className="space-y-2">
+                                    {roomsList.map((roomName) => {
+                                      const observersInRoom = sortedBookings.filter(b =>
+                                        rooms.length > 0 ? getObserverRoom(slot, b, sortedBookings) === roomName : true
+                                      );
+                                      return (
+                                        <div key={roomName} className="bg-slate-50 rounded-xl p-2.5 space-y-2">
+                                          <div className="text-xs font-bold text-indigo-700 break-words">{roomName}</div>
+                                          {observersInRoom.length === 0 ? (
+                                            <p className="text-[11px] text-slate-400 italic">لا يوجد مراقبون مخصصون بعد</p>
+                                          ) : (
+                                            observersInRoom.map((b) => {
+                                              const studentObj = students.find(s => s.uid === b.student_id);
+                                              return (
+                                                <div key={b.id} className="flex flex-wrap items-center justify-between gap-2 bg-white rounded-lg p-2 border border-slate-100">
+                                                  <div className="min-w-0 flex-1">
+                                                    <div className="text-xs font-bold text-slate-800 break-words">{b.student_name}</div>
+                                                    <div className="text-[10px] text-slate-400">{studentObj?.university_id || 'مراقب'}</div>
+                                                  </div>
+                                                  <div className="flex items-center gap-1 shrink-0">
+                                                    <button
+                                                      onClick={() => toggleAttendance(b.id, 'present')}
+                                                      className={`p-1.5 rounded-md border ${b.attendance_status === 'present' ? 'bg-emerald-50 border-emerald-300 text-emerald-600' : 'border-slate-200 text-slate-400'}`}
+                                                      title="حاضر"
+                                                    >
+                                                      <Check size={12} />
+                                                    </button>
+                                                    <button
+                                                      onClick={() => toggleAttendance(b.id, 'absent')}
+                                                      className={`p-1.5 rounded-md border ${b.attendance_status === 'absent' ? 'bg-red-50 border-red-300 text-red-600' : 'border-slate-200 text-slate-400'}`}
+                                                      title="غائب"
+                                                    >
+                                                      <X size={12} />
+                                                    </button>
+                                                    <button
+                                                      onClick={() => toggleAttendance(b.id, 'pending')}
+                                                      className={`px-2 py-1 rounded-md border text-[10px] font-bold ${b.attendance_status === 'pending' || !b.attendance_status ? 'bg-slate-100 border-slate-300 text-slate-600' : 'border-slate-200 text-slate-400'}`}
+                                                    >
+                                                      انتظار
+                                                    </button>
+                                                  </div>
+                                                </div>
+                                              );
+                                            })
+                                          )}
+                                        </div>
+                                      );
+                                    })}
+                                  </div>
+
+                                  <div className="flex flex-wrap gap-2 pt-1">
+                                    <button
+                                      onClick={() => handleDownloadSlotCSV(slot)}
+                                      className="flex-1 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 font-bold px-3 py-2 rounded-xl text-[11px] flex items-center justify-center gap-1.5 border border-indigo-100"
+                                    >
+                                      <Download size={13} />
+                                      <span>تنزيل التوزيع (Excel)</span>
+                                    </button>
+                                  </div>
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+
+                      {/* Desktop Table View */}
+                      <div className="hidden md:block overflow-x-auto">
+                        <table className="w-full text-right text-sm md:text-base">
                         <thead>
                           <tr className="bg-slate-50 text-slate-500 text-sm">
                             <th className="px-6 py-4 font-medium">المادة</th>
@@ -1217,11 +1486,39 @@ export default function AdminSlots() {
                                   <tr className="bg-slate-50/70">
                                     <td colSpan={4} className="px-6 py-4">
                                       <div className="bg-white rounded-2xl p-4 border border-slate-200/60 shadow-xs space-y-4 text-right">
-                                        <div className="flex justify-between items-center border-b border-slate-100 pb-2 flex-row-reverse">
-                                          <span className="text-sm font-bold text-slate-800 font-sans">توزيع المراقبين على القاعات وحالة الحضور</span>
-                                          <span className="text-xs text-slate-500">
-                                            التوزيع: {slot.observers_per_room ?? 3} مراقبين لكل قاعة بالتسلسل الزمني للحجز
-                                          </span>
+                                        <div className="flex flex-wrap justify-between items-center gap-2 border-b border-slate-100 pb-3">
+                                          <div>
+                                            <span className="text-sm font-bold text-slate-800 font-sans block">توزيع المراقبين على القاعات وحالة الحضور</span>
+                                            <span className="text-xs text-slate-500">
+                                              التوزيع: {slot.observers_per_room ?? 3} مراقبين لكل قاعة بالتسلسل الزمني للحجز
+                                            </span>
+                                          </div>
+                                          <button
+                                            type="button"
+                                            disabled={syncingSlotId === slot.id}
+                                            onClick={async () => {
+                                              setSyncingSlotId(slot.id);
+                                              try {
+                                                await syncSlotSecurityData({
+                                                  slotId: slot.id,
+                                                  slot,
+                                                  roomConfig: roomConfigs[slot.id] || extractRoomConfig(slot),
+                                                  slotBookings,
+                                                  settings: globalSettings,
+                                                  stripLegacyFromExamSlot: true,
+                                                });
+                                              } catch (err) {
+                                                console.error('Failed to sync slot room assignments:', err);
+                                                alert('تعذر تحديث توزيع القاعات لهذه المادة.');
+                                              } finally {
+                                                setSyncingSlotId(null);
+                                              }
+                                            }}
+                                            className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 rounded-xl text-xs font-bold transition-colors disabled:opacity-50"
+                                          >
+                                            {syncingSlotId === slot.id ? <Loader2 size={13} className="animate-spin" /> : <RefreshCw size={13} />}
+                                            <span>تحديث وتزامن التوزيع</span>
+                                          </button>
                                         </div>
 
                                         {/* 3-Column Table */}
@@ -1382,6 +1679,7 @@ export default function AdminSlots() {
                         </tbody>
                       </table>
                     </div>
+                    </>
                   )}
                 </div>
               )}

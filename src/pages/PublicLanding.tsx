@@ -510,57 +510,100 @@ export default function PublicLanding({ isPreview = false }: { isPreview?: boole
                             <p>لا توجد امتحانات مضافة لهذه السنة بعد.</p>
                           </div>
                         ) : (
-                          <div className="overflow-x-auto mt-4">
-                            <table className="w-full text-right text-sm border-collapse min-w-[600px] md:min-w-full">
-                              <thead>
-                                <tr className="border-b border-slate-100 text-slate-500 text-xs bg-slate-50/50">
-                                  <th className="py-3 px-4 font-bold">اسم المقرر / المادة</th>
-                                  <th className="py-3 px-4 font-bold">تاريخ المادة</th>
-                                  <th className="py-3 px-4 font-bold">توقيت المادة (من - إلى)</th>
-                                  <th className="py-3 px-4 font-bold text-center">توزيع القاعات الامتحانية</th>
-                                </tr>
-                              </thead>
-                              <tbody className="divide-y divide-slate-100">
-                                {yearSlots.map((slot) => {
-                                  const unlocked = getIsUnlocked(slot);
-                                  const durationText = slot.duration_hours ? `${slot.duration_hours} ساعة` : 'ساعتين';
+                          <>
+                            {/* Mobile Smart Cards View */}
+                            <div className="md:hidden space-y-3 mt-4">
+                              {yearSlots.map((slot) => {
+                                const unlocked = getIsUnlocked(slot);
+                                const durationText = slot.duration_hours ? `${slot.duration_hours} ساعة` : 'ساعتين';
 
-                                  return (
-                                    <tr key={slot.id} className="hover:bg-slate-50/30 transition-colors">
-                                      <td className="py-3.5 px-4 font-bold text-slate-900">{slot.course_name}</td>
-                                      <td className="py-3.5 px-4 text-slate-600 font-sans font-medium">{slot.exam_date}</td>
-                                      <td className="py-3.5 px-4 text-slate-600 font-sans">
-                                        <div className="flex items-center gap-2">
-                                          <Clock size={13} className="text-slate-400" />
-                                          <span className="font-medium">من {slot.start_time} إلى {slot.end_time}</span>
-                                          <span className="text-[10px] text-slate-400">({durationText})</span>
-                                        </div>
-                                      </td>
-                                      <td className="py-3.5 px-4 text-center">
-                                        {unlocked ? (
-                                          <button
-                                            onClick={() => handleOpenDistribution(slot)}
-                                            className="bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs px-3.5 py-1.5 rounded-xl transition-all shadow-xs flex items-center gap-1.5 mx-auto"
-                                          >
-                                            <span>عرض القاعات</span>
-                                          </button>
-                                        ) : (
-                                          <button
-                                            disabled
-                                            title={getRemainingTimeText(slot)}
-                                            className="bg-slate-100 text-slate-400 border border-slate-200 font-bold text-[11px] px-3 py-1.5 rounded-xl flex items-center gap-1 mx-auto cursor-not-allowed opacity-75"
-                                          >
-                                            <Lock size={12} />
-                                            <span>مغلق مؤقتاً</span>
-                                          </button>
-                                        )}
-                                      </td>
-                                    </tr>
-                                  );
-                                })}
-                              </tbody>
-                            </table>
-                          </div>
+                                return (
+                                  <div key={slot.id} className="bg-white rounded-2xl border border-slate-100 p-4 shadow-xs space-y-3">
+                                    <h4 className="font-bold text-slate-900 text-sm leading-snug break-words">{slot.course_name}</h4>
+                                    <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 text-xs text-slate-600">
+                                      <span className="font-medium">{slot.exam_date}</span>
+                                      <span className="flex items-center gap-1">
+                                        <Clock size={12} className="text-slate-400 shrink-0" />
+                                        <span>من {slot.start_time} إلى {slot.end_time} ({durationText})</span>
+                                      </span>
+                                    </div>
+                                    <div>
+                                      {unlocked ? (
+                                        <button
+                                          onClick={() => handleOpenDistribution(slot)}
+                                          className="w-full bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs px-4 py-2.5 rounded-xl transition-all shadow-xs flex items-center justify-center gap-1.5"
+                                        >
+                                          <span>عرض القاعات</span>
+                                        </button>
+                                      ) : (
+                                        <button
+                                          disabled
+                                          title={getRemainingTimeText(slot)}
+                                          className="w-full bg-slate-100 text-slate-500 border border-slate-200 font-bold text-xs px-4 py-2.5 rounded-xl flex items-center justify-center gap-1.5 cursor-not-allowed opacity-85"
+                                        >
+                                          <Lock size={13} className="shrink-0" />
+                                          <span>مغلق مؤقتاً</span>
+                                        </button>
+                                      )}
+                                    </div>
+                                  </div>
+                                );
+                              })}
+                            </div>
+
+                            {/* Desktop Table View */}
+                            <div className="hidden md:block overflow-x-auto mt-4">
+                              <table className="w-full text-right text-sm border-collapse">
+                                <thead>
+                                  <tr className="border-b border-slate-100 text-slate-500 text-xs bg-slate-50/50">
+                                    <th className="py-3 px-4 font-bold">اسم المقرر / المادة</th>
+                                    <th className="py-3 px-4 font-bold">تاريخ المادة</th>
+                                    <th className="py-3 px-4 font-bold">توقيت المادة (من - إلى)</th>
+                                    <th className="py-3 px-4 font-bold text-center">توزيع القاعات الامتحانية</th>
+                                  </tr>
+                                </thead>
+                                <tbody className="divide-y divide-slate-100">
+                                  {yearSlots.map((slot) => {
+                                    const unlocked = getIsUnlocked(slot);
+                                    const durationText = slot.duration_hours ? `${slot.duration_hours} ساعة` : 'ساعتين';
+
+                                    return (
+                                      <tr key={slot.id} className="hover:bg-slate-50/30 transition-colors">
+                                        <td className="py-3.5 px-4 font-bold text-slate-900">{slot.course_name}</td>
+                                        <td className="py-3.5 px-4 text-slate-600 font-sans font-medium">{slot.exam_date}</td>
+                                        <td className="py-3.5 px-4 text-slate-600 font-sans">
+                                          <div className="flex items-center gap-2">
+                                            <Clock size={13} className="text-slate-400" />
+                                            <span className="font-medium">من {slot.start_time} إلى {slot.end_time}</span>
+                                            <span className="text-[10px] text-slate-400">({durationText})</span>
+                                          </div>
+                                        </td>
+                                        <td className="py-3.5 px-4 text-center">
+                                          {unlocked ? (
+                                            <button
+                                              onClick={() => handleOpenDistribution(slot)}
+                                              className="bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs px-3.5 py-1.5 rounded-xl transition-all shadow-xs flex items-center gap-1.5 mx-auto"
+                                            >
+                                              <span>عرض القاعات</span>
+                                            </button>
+                                          ) : (
+                                            <button
+                                              disabled
+                                              title={getRemainingTimeText(slot)}
+                                              className="bg-slate-100 text-slate-400 border border-slate-200 font-bold text-[11px] px-3 py-1.5 rounded-xl flex items-center gap-1 mx-auto cursor-not-allowed opacity-75"
+                                            >
+                                              <Lock size={12} />
+                                              <span>مغلق مؤقتاً</span>
+                                            </button>
+                                          )}
+                                        </td>
+                                      </tr>
+                                    );
+                                  })}
+                                </tbody>
+                              </table>
+                            </div>
+                          </>
                         )}
                       </div>
                     )}

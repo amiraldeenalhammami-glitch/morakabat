@@ -14,11 +14,35 @@
   
   body {
     @apply bg-slate-50 text-slate-900;
-    overflow-x: hidden;
+    overflow-x: clip;
+    overscroll-behavior-y: auto;
   }
 
   /* Smooth momentum touch scrolling on mobile devices */
   .overflow-x-auto, .overflow-y-auto {
     -webkit-overflow-scrolling: touch;
+    overscroll-behavior: contain;
+  }
+}
+
+@layer utilities {
+  .min-h-\[100dvh\] {
+    min-height: 100vh;
+    min-height: 100dvh;
+  }
+
+  .h-\[100dvh\] {
+    height: 100vh;
+    height: 100dvh;
+  }
+
+  .min-h-\[100svh\] {
+    min-height: 100vh;
+    min-height: 100svh;
+  }
+
+  .h-\[100svh\] {
+    height: 100vh;
+    height: 100svh;
   }
 }
