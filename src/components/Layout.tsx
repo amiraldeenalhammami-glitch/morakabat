@@ -7,9 +7,10 @@ import { Logo } from './Logo';
 import { usePWA } from '../hooks/usePWA';
 import { checkAndRunTrimming } from '../utils/trimming';
 import { DeveloperFooter } from './DeveloperFooter';
+import { getObserverTypeDisplayLabel } from '../utils/observerRanks';
 
 export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const { profile, isAdmin } = useAuth();
+  const { profile, isAdmin, isSuperAdmin, isDean, isViceDean } = useAuth();
   const navigate = useNavigate();
   const location = useLocation();
   const [isMenuOpen, setIsMenuOpen] = React.useState(false);
@@ -151,9 +152,21 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
             <div className="flex-1 min-w-0">
               <p className="text-sm font-medium text-slate-900 break-words leading-snug">{profile?.name}</p>
               <div className="mt-1">
-                {isAdmin ? (
+                {isSuperAdmin ? (
+                  <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold bg-indigo-600 text-white">
+                    سوبر أدمن
+                  </span>
+                ) : isDean ? (
+                  <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold bg-slate-900 text-white">
+                    العميد
+                  </span>
+                ) : isViceDean ? (
+                  <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-100 text-amber-800 ring-1 ring-inset ring-amber-200">
+                    نائب العميد للشؤون الإدارية
+                  </span>
+                ) : isAdmin ? (
                   <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold bg-indigo-100 text-indigo-700 ring-1 ring-inset ring-indigo-200">
-                    مدير
+                    مشرف المراقبين
                   </span>
                 ) : isExamOfficer ? (
                   <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold bg-purple-100 text-purple-700 ring-1 ring-inset ring-purple-200">
@@ -161,7 +174,7 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
                   </span>
                 ) : (
                   <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-100 text-emerald-700 ring-1 ring-inset ring-emerald-200">
-                    {profile?.observer_type || 'مراقب'}
+                    {getObserverTypeDisplayLabel(profile?.observer_type)}
                   </span>
                 )}
               </div>

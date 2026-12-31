@@ -6,9 +6,15 @@ import { db } from '../firebase';
 import { AppSettings } from '../types';
 import { handleFirestoreError, OperationType } from '../utils/errorHandlers';
 import { uploadToCloudinary } from '../utils/cloudinary';
+import {
+  formatObserverTypeWithRank,
+  getEffectiveRequiredHours,
+  getRequiredHoursSource,
+  getRoleDisplayLabel,
+} from '../utils/observerRanks';
 
 export default function ProfilePage() {
-  const { profile, user } = useAuth();
+  const { profile, user, isAdmin, isSuperAdmin } = useAuth();
   const [isEditing, setIsEditing] = useState(false);
   const [loading, setLoading] = useState(false);
   const [globalSettings, setGlobalSettings] = useState<AppSettings | null>(null);
@@ -21,7 +27,7 @@ export default function ProfilePage() {
     department: '',
   });
 
-  const isLockedForUser = globalSettings?.profiles_locked && profile?.role !== 'admin';
+  const isLockedForUser = globalSettings?.profiles_locked && !isAdmin;
 
   useEffect(() => {
     if (profile && !isEditing) {
@@ -83,9 +89,10 @@ export default function ProfilePage() {
     }
   };
 
-  const requiredHours = profile.required_hours_mode === 'manual' 
-    ? (profile.required_hours || 16) 
-    : (globalSettings?.default_required_hours || 16);
+  const requiredHours = getEffectiveRequiredHours(profile, globalSettings);
+  const hoursSource = getRequiredHoursSource(profile, globalSettings);
+  const hoursSourceLabel = hoursSource === 'manual' ? 'تحديد يدوي' : hoursSource === 'rank' ? 'حسب الرتبة' : 'افتراضي';
+  const roleLabel = getRoleDisplayLabel(profile.role, isSuperAdmin);
 
   const infoItems = [
     { label: 'الاسم الكامل', value: profile.name, icon: User, key: 'name' },
@@ -93,8 +100,15 @@ export default function ProfilePage() {
     { label: 'رقم الهاتف', value: profile.phone || 'غير محدد', icon: Phone, key: 'phone' },
     { label: 'الرقم الجامعي', value: profile.university_id || 'غير محدد', icon: IdCard, key: 'university_id' },
     { label: 'القسم / التخصص', value: profile.department || 'غير محدد', icon: Building, key: 'department' },
-    { label: 'الساعات المطلوبة', value: `${requiredHours} ساعة`, icon: Clock, readonly: true },
-    { label: 'نوع الحساب', value: profile.role === 'admin' ? 'مدير نظام' : 'مراقب', icon: Shield, readonly: true },
+    { label: 'الساعات المطلوبة', value: `${requiredHours} ساعة (${hoursSourceLabel})`, icon: Clock, readonly: true },
+    {
+      label: 'نوع الحساب / الصفة',
+      value: profile.role === 'student'
+        ? formatObserverTypeWithRank(profile.observer_type, profile.observer_rank)
+        : roleLabel,
+      icon: Shield,
+      readonly: true,
+    },
   ];
 
   return (
@@ -159,7 +173,7 @@ export default function ProfilePage() {
           </div>
           <div>
             <p className="text-xs font-bold text-amber-500 uppercase tracking-wider mb-1">حماية الحسابات</p>
-            <p className="font-medium text-slate-800">تم إغلاق تعديل البيانات من قبل الإدارة لاعتماد الحسابات</p>
+            <p className="font-medium text-slate-800">تم إيقاف تعديل البيانات مؤقتاً لاعتماد الحسابات. إذا احتجت أي تعديل، يُرجى التواصل مشكوراً مع الإدارة.</p>
           </div>
         </div>
       )}
@@ -239,8 +253,8 @@ export default function ProfilePage() {
                     <Clock size={14} /> قيد المراجعة
                   </span>
                 )}
-                <span className={`px-4 py-2 rounded-full text-xs font-bold ${profile.role === 'admin' ? 'bg-rose-50 text-rose-600' : 'bg-indigo-50 text-indigo-600'}`}>
-                  {profile.role === 'admin' ? 'مدير نظام' : 'مراقب'}
+                <span className={`px-4 py-2 rounded-full text-xs font-bold ${isAdmin ? 'bg-rose-50 text-rose-600' : 'bg-indigo-50 text-indigo-600'}`}>
+                  {roleLabel}
                 </span>
               </div>
             </div>

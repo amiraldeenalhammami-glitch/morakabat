@@ -6,7 +6,20 @@ import { ExamSlot, Booking, AppSettings, UserProfile, RoomRange, SlotRoomsConfig
 import { handleFirestoreError, OperationType } from '../utils/errorHandlers';
 import { Plus, Trash2, Edit2, X, Check, Calendar, Clock, MapPin, Users, Loader2, User, Download, Shield, AlertCircle, Sparkles, Upload, ChevronDown, HelpCircle, RefreshCw } from 'lucide-react';
 import SecurityConfirmModal from '../components/SecurityConfirmModal';
-import { getSlotRooms, getObserverRoom } from '../utils/roomUtils';
+import {
+  getSlotRooms,
+  buildSupervisorRoomGroups,
+  getRequiredSupervisorsCount,
+  getSlotDistributionAssignments,
+} from '../utils/roomUtils';
+import {
+  getEffectiveRequiredHours,
+  getEffectiveRoomsPerSupervisor,
+  getObserverTypeDisplayLabel,
+  isFacultyObserver,
+  isSuperAdminUser,
+  isTechnicalObserver,
+} from '../utils/observerRanks';
 import { parseCSVToSlots } from '../utils/csvParser';
 import { parseCSVToStudentDistribution } from '../utils/studentDistributionParser';
 import { parseCSVToStudentResults } from '../utils/studentResultsParser';
@@ -19,6 +32,7 @@ import {
   syncSlotSecurityData,
   toExamStartTimestamp,
 } from '../utils/observerRoomSecurity';
+import { exportToExcel, ExcelRowInput } from '../utils/excelExport';
 
 export default function AdminSlots() {
   const { user, profile } = useAuth();
@@ -133,7 +147,7 @@ export default function AdminSlots() {
     const unsubscribeUsers = onSnapshot(collection(db, 'users'), (snapshot) => {
       setStudents(snapshot.docs
         .map(doc => ({ uid: doc.id, ...doc.data() } as UserProfile))
-        .filter(u => u.role === 'student' && u.email !== "amiraldeenalhammami@ab3adacademy.com")
+        .filter(u => u.role === 'student' && !isSuperAdminUser(u))
       );
     }, (error) => {
       handleFirestoreError(error, OperationType.GET, 'users');
@@ -161,31 +175,28 @@ export default function AdminSlots() {
     fetchSettings();
   }, []);
 
-  const handleDownloadCSV = () => {
-    const headers = ['اسم المادة', 'السنة الدراسية', 'تاريخ المادة', 'وقت البدء', 'مدة الامتحان'];
+  const handleDownloadCSV = async () => {
     const yearNames = ['الأولى', 'الثانية', 'الثالثة', 'الرابعة', 'الخامسة', 'ماجستير أكاديمي', 'ماجستير تأهيل وتخصص'];
     const years = [1, 2, 3, 4, 5, 6, 7];
+    const rows: ExcelRowInput[] = [];
+    let totalCourses = 0;
+    let totalHours = 0;
 
-    let csvRows: string[] = [];
-    csvRows.push('النسخة النهائية من البرنامج الامتحاني');
-    csvRows.push(''); // Spacer
-    csvRows.push(headers.join(',')); // Main headers at the top
-    
     years.forEach((yr) => {
       const yearSlots = slots
-        .filter(s => s.academic_year === yr && !s.isDeleted)
+        .filter((s) => s.academic_year === yr && !s.isDeleted)
         .sort((a, b) => a.exam_date.localeCompare(b.exam_date));
-        
+
       if (yearSlots.length > 0) {
-        // Add a clear divider row for this academic year
-        const getCsvYearHeader = (yrNum: number) => {
-          if (yrNum === 6) return 'مواد ماجستير أكاديمي';
-          if (yrNum === 7) return 'مواد ماجستير تأهيل وتخصص';
-          return `مواد السنة ${yearNames[yrNum - 1]}`;
-        };
-        csvRows.push(`--- ${getCsvYearHeader(yr)} ---`);
-        
-        yearSlots.forEach(s => {
+        const yearLabel =
+          yr === 6
+            ? 'مواد ماجستير أكاديمي'
+            : yr === 7
+            ? 'مواد ماجستير تأهيل وتخصص'
+            : `مواد السنة ${yearNames[yr - 1]}`;
+        rows.push({ kind: 'section', label: `${yearLabel} (${yearSlots.length} مادة)` });
+
+        yearSlots.forEach((s) => {
           let duration = s.duration_hours || 2;
           if (!s.duration_hours && s.start_time && s.end_time) {
             try {
@@ -194,35 +205,59 @@ export default function AdminSlots() {
               const startMin = parseInt(start[0]) * 60 + parseInt(start[1]);
               const endMin = parseInt(end[0]) * 60 + parseInt(end[1]);
               duration = Math.max(1, Math.round((endMin - startMin) / 60));
-            } catch (e) {
+            } catch {
               duration = 2;
             }
           }
-          
-          const row = [
-            s.course_name,
-            yearNames[yr - 1],
-            s.exam_date,
-            s.start_time,
-            `${duration} ساعات`
-          ];
-          csvRows.push(row.join(','));
+
+          totalCourses += 1;
+          totalHours += duration;
+
+          rows.push({
+            kind: 'data',
+            values: {
+              course_name: s.course_name,
+              academic_year: yearNames[yr - 1],
+              exam_date: s.exam_date,
+              start_time: s.start_time || '-',
+              end_time: s.end_time || '-',
+              duration,
+            },
+          });
         });
-        csvRows.push(''); // Spacer between sections
       }
     });
 
-    const csvContent = csvRows.join('\n');
+    if (totalCourses > 0) {
+      rows.push({
+        kind: 'total',
+        values: {
+          course_name: `الإجمالي (${totalCourses} مادة)`,
+          academic_year: '',
+          exam_date: '',
+          start_time: '',
+          end_time: '',
+          duration: totalHours,
+        },
+      });
+    }
 
-    const blob = new Blob(['\ufeff' + csvContent], { type: 'text/csv;charset=utf-8;' });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.setAttribute('href', url);
-    link.setAttribute('download', 'النسخة_النهائية_من_البرنامج_الامتحاني.csv');
-    link.style.visibility = 'hidden';
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
+    await exportToExcel({
+      fileName: 'النسخة_النهائية_من_البرنامج_الامتحاني',
+      sheetName: 'البرنامج الامتحاني',
+      title: 'النسخة النهائية من البرنامج الامتحاني',
+      summaryText: `إجمالي المواد: ${totalCourses} مادة   |   إجمالي ساعات المراقبة المحسوبة: ${totalHours} ساعة`,
+      theme: 'navy',
+      columns: [
+        { header: 'اسم المادة', key: 'course_name', align: 'right', minWidth: 28, maxWidth: 46 },
+        { header: 'السنة الدراسية', key: 'academic_year', align: 'center', minWidth: 20 },
+        { header: 'تاريخ المادة', key: 'exam_date', align: 'center', minWidth: 16 },
+        { header: 'وقت البدء', key: 'start_time', align: 'center', minWidth: 14 },
+        { header: 'وقت الانتهاء', key: 'end_time', align: 'center', minWidth: 14 },
+        { header: 'الساعات المحسوبة كمراقبة', key: 'duration', align: 'center', minWidth: 22, numFmt: '0" ساعة"' },
+      ],
+      rows,
+    });
   };
 
   const getRoomsCount = (data: typeof formData) => {
@@ -375,8 +410,7 @@ export default function AdminSlots() {
           
           for (const booking of slotBookingsToProcess) {
             const student = students.find(u => u.uid === booking.student_id);
-            const defaultReqHours = globalSettings?.default_required_hours ?? 16;
-            const requiredHours = Number(student?.required_hours_mode === 'manual' ? (student?.required_hours ?? defaultReqHours) : defaultReqHours);
+            const requiredHours = getEffectiveRequiredHours(student, globalSettings);
             
             // Calculate other active hours (excluding the current slot)
             const studentOtherBookings = bookings.filter(b => b.student_id === booking.student_id && b.slot_id !== existingDeletedSlot.id);
@@ -459,10 +493,8 @@ export default function AdminSlots() {
     }
   };
 
-  const handleDownloadSlotCSV = (slot: ExamSlot) => {
-    const headers = ['مكان المراقبة', 'اسم المراقب', 'حالة الحضور'];
-    
-    const slotBookings = bookings.filter(b => b.slot_id === slot.id);
+  const handleDownloadSlotCSV = async (slot: ExamSlot) => {
+    const slotBookings = bookings.filter((b) => b.slot_id === slot.id);
     const sortedBookings = [...slotBookings].sort((a, b) => {
       const timeA = a.createdAt ? new Date(a.createdAt).getTime() : 0;
       const timeB = b.createdAt ? new Date(b.createdAt).getTime() : 0;
@@ -470,53 +502,120 @@ export default function AdminSlots() {
       return a.id.localeCompare(b.id);
     });
 
+    const maxN = getEffectiveRoomsPerSupervisor(globalSettings);
+    const assignments = getSlotDistributionAssignments(slot, sortedBookings, maxN);
+    const supervisorGroups = buildSupervisorRoomGroups(slot, maxN);
+    const facultyBookings = sortedBookings.filter((b) => isFacultyObserver(b.observer_type));
+    const regularBookings = sortedBookings.filter((b) => !isFacultyObserver(b.observer_type));
+
     const rooms = getSlotRooms(slot);
     const roomsList = rooms.length > 0 ? rooms : ['القاعة العامة'];
 
-    const rows: string[][] = [];
+    const rows: ExcelRowInput[] = [];
+    let presentCount = 0;
+    let absentCount = 0;
+    let pendingCount = 0;
 
-    roomsList.forEach(roomName => {
-      const observersInRoom = sortedBookings.filter(b => 
-        rooms.length > 0 
-          ? getObserverRoom(slot, b, sortedBookings) === roomName 
-          : true
+    if (supervisorGroups.length > 0) {
+      rows.push({ kind: 'section', label: `أعضاء الهيئة التدريسية (مشرفو القاعات - ${supervisorGroups.length})` });
+      supervisorGroups.forEach((grp, idx) => {
+        const assignedSup = facultyBookings[idx];
+        const roomsText = `${grp.primaryRoom} (رئيسية) | ${grp.rooms.join('، ')}`;
+        if (!assignedSup) {
+          rows.push({
+            kind: 'data',
+            values: {
+              role: 'مشرف قاعات',
+              location: roomsText,
+              name: 'لم يُحجز بعد',
+              type: 'عضو هيئة تدريسية (مشرف قاعة)',
+              status: 'لم يُحجز بعد',
+            },
+          });
+        } else {
+          let statusStr = 'قيد الانتظار';
+          if (assignedSup.attendance_status === 'present') {
+            statusStr = '✓ حاضر';
+            presentCount += 1;
+          } else if (assignedSup.attendance_status === 'absent') {
+            statusStr = '✗ غائب';
+            absentCount += 1;
+          } else {
+            pendingCount += 1;
+          }
+          rows.push({
+            kind: 'data',
+            values: {
+              role: 'مشرف قاعات',
+              location: roomsText,
+              name: assignedSup.student_name,
+              type: getObserverTypeDisplayLabel(assignedSup.observer_type),
+              status: statusStr,
+            },
+          });
+        }
+      });
+    }
+
+    rows.push({ kind: 'section', label: `توزيع المراقبين وأمناء القاعات (${roomsList.length} قاعة)` });
+    roomsList.forEach((roomName) => {
+      const observersInRoom = regularBookings.filter((b) =>
+        rooms.length > 0 ? assignments[b.id]?.roomName === roomName : true
       );
 
       if (observersInRoom.length === 0) {
-        rows.push([
-          roomName,
-          'لا يوجد مراقبون مخصصون بعد',
-          'غائب'
-        ]);
+        rows.push({
+          kind: 'data',
+          values: {
+            role: 'مراقب',
+            location: roomName,
+            name: 'لا يوجد مراقبون مخصصون بعد',
+            type: '-',
+            status: 'قيد الانتظار',
+          },
+        });
       } else {
-        observersInRoom.forEach(b => {
+        observersInRoom.forEach((b) => {
           let statusStr = 'قيد الانتظار';
-          if (b.attendance_status === 'present') statusStr = '✓ حاضر';
-          if (b.attendance_status === 'absent') statusStr = '✗ غائب';
+          if (b.attendance_status === 'present') {
+            statusStr = '✓ حاضر';
+            presentCount += 1;
+          } else if (b.attendance_status === 'absent') {
+            statusStr = '✗ غائب';
+            absentCount += 1;
+          } else {
+            pendingCount += 1;
+          }
 
-          rows.push([
-            roomName,
-            b.student_name,
-            statusStr
-          ]);
+          rows.push({
+            kind: 'data',
+            values: {
+              role: isTechnicalObserver(b.observer_type) ? 'عضو هيئة فنية (أمين قاعة)' : 'مراقب',
+              location: roomName,
+              name: b.student_name,
+              type: getObserverTypeDisplayLabel(b.observer_type),
+              status: statusStr,
+            },
+          });
         });
       }
     });
 
-    const csvContent = [
-      headers.join(','),
-      ...rows.map(r => r.map(cell => `"${(cell || '').replace(/"/g, '""')}"`).join(','))
-    ].join('\n');
-
-    const blob = new Blob(['\ufeff' + csvContent], { type: 'text/csv;charset=utf-8;' });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.setAttribute('href', url);
-    link.setAttribute('download', `${slot.course_name}_حضور_وتوزيع.csv`);
-    link.style.visibility = 'hidden';
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
+    await exportToExcel({
+      fileName: `${slot.course_name}_حضور_وتوزيع`,
+      sheetName: 'حضور وتوزيع القاعات',
+      title: `كشف حضور وتوزيع القاعات — ${slot.course_name}`,
+      summaryText: `التاريخ: ${slot.exam_date}   |   الوقت: ${slot.start_time}   |   إجمالي الحجوزات: ${sortedBookings.length}   |   حاضر: ${presentCount}   |   غائب: ${absentCount}   |   قيد الانتظار: ${pendingCount}`,
+      theme: 'indigo',
+      columns: [
+        { header: 'الدور', key: 'role', align: 'center', minWidth: 24, isStatus: true },
+        { header: 'مكان المراقبة / الإشراف', key: 'location', align: 'right', minWidth: 24, maxWidth: 48 },
+        { header: 'اسم المراقب / المشرف', key: 'name', align: 'right', minWidth: 24, maxWidth: 40 },
+        { header: 'الصفة', key: 'type', align: 'center', minWidth: 26, isStatus: true },
+        { header: 'حالة الحضور', key: 'status', align: 'center', minWidth: 16, isStatus: true },
+      ],
+      rows,
+    });
   };
 
   const readCSVFile = (file: File, callback: (text: string) => void) => {
@@ -816,8 +915,7 @@ export default function AdminSlots() {
           
           for (const booking of slotBookingsToProcess) {
             const student = students.find(u => u.uid === booking.student_id);
-            const defaultReqHours = globalSettings?.default_required_hours ?? 16;
-            const requiredHours = Number(student?.required_hours_mode === 'manual' ? (student?.required_hours ?? defaultReqHours) : defaultReqHours);
+            const requiredHours = getEffectiveRequiredHours(student, globalSettings);
             
             const studentOtherBookings = bookings.filter(b => b.student_id === booking.student_id && b.slot_id !== existingDeletedSlot.id);
             const otherActiveHours = studentOtherBookings.reduce((sum, b) => {
@@ -1212,16 +1310,22 @@ export default function AdminSlots() {
                       {/* Mobile Smart Cards View */}
                       <div className="md:hidden space-y-3">
                         {yearSlots.map((slot) => {
+                          const maxN = getEffectiveRoomsPerSupervisor(globalSettings);
                           const slotBookings = bookings.filter(b => b.slot_id === slot.id);
-                          const current = slotBookings.length;
-                          const required = slot.required_invigilators;
-                          const isFull = current >= required;
                           const sortedBookings = [...slotBookings].sort((a, b) => {
                             const timeA = a.createdAt ? new Date(a.createdAt).getTime() : 0;
                             const timeB = b.createdAt ? new Date(b.createdAt).getTime() : 0;
                             if (timeA !== timeB) return timeA - timeB;
                             return a.id.localeCompare(b.id);
                           });
+                          const facultyBookings = sortedBookings.filter(b => isFacultyObserver(b.observer_type));
+                          const regularBookings = sortedBookings.filter(b => !isFacultyObserver(b.observer_type));
+                          const current = regularBookings.length;
+                          const required = slot.required_invigilators;
+                          const requiredSupervisors = getRequiredSupervisorsCount(slot, maxN);
+                          const supervisorGroups = buildSupervisorRoomGroups(slot, maxN);
+                          const assignments = getSlotDistributionAssignments(slot, sortedBookings, maxN);
+                          const isFull = current >= required;
                           const rooms = getSlotRooms(slot);
                           const roomsList = rooms.length > 0 ? rooms : ['القاعة العامة'];
 
@@ -1267,15 +1371,23 @@ export default function AdminSlots() {
                               {/* Occupancy */}
                               <div className="space-y-1.5">
                                 <div className="flex justify-between text-xs">
-                                  <span className="text-slate-500 font-medium">الحجوزات</span>
+                                  <span className="text-slate-500 font-medium">المراقبون (أعضاء فنية ومراقبون)</span>
                                   <span className={isFull ? 'text-green-700 font-bold' : 'text-slate-700 font-bold'}>{current} / {required}</span>
                                 </div>
                                 <div className="w-full h-1.5 bg-slate-200 rounded-full overflow-hidden">
                                   <div
                                     className={`h-full transition-all ${isFull ? 'bg-green-500' : 'bg-indigo-500'}`}
-                                    style={{ width: `${Math.min((current / required) * 100, 100)}%` }}
+                                    style={{ width: `${Math.min((current / Math.max(1, required)) * 100, 100)}%` }}
                                   />
                                 </div>
+                                {requiredSupervisors > 0 && (
+                                  <div className="flex justify-between text-xs pt-1">
+                                    <span className="text-emerald-700 font-medium">المشرفون (هيئة تدريسية • N={maxN})</span>
+                                    <span className={facultyBookings.length >= requiredSupervisors ? 'text-emerald-700 font-bold' : 'text-amber-700 font-bold'}>
+                                      {facultyBookings.length} / {requiredSupervisors}
+                                    </span>
+                                  </div>
+                                )}
                               </div>
 
                               {/* Toggle Room Details */}
@@ -1318,10 +1430,50 @@ export default function AdminSlots() {
                                     </button>
                                   </div>
 
+                                  {/* Faculty Supervisors Balanced Zone Groups (Mobile) */}
+                                  {supervisorGroups.length > 0 && (
+                                    <div className="space-y-2 pb-2 border-b border-slate-100">
+                                      <div className="text-xs font-extrabold text-emerald-800">
+                                        مشرفو القاعات (أعضاء الهيئة التدريسية (مشرف قاعة) — N={maxN})
+                                      </div>
+                                      {supervisorGroups.map((grp, gIdx) => {
+                                        const sup = facultyBookings[gIdx];
+                                        return (
+                                          <div key={`${grp.zone}-${gIdx}`} className="bg-emerald-50/60 border border-emerald-200/80 rounded-xl p-2.5 space-y-1.5">
+                                            <div className="flex flex-wrap items-center justify-between gap-1">
+                                              <span className="text-[11px] font-bold text-emerald-900">{grp.zoneLabel}</span>
+                                              <span className="text-[10px] font-bold bg-emerald-600 text-white px-2 py-0.5 rounded-md">
+                                                الرئيسية: {grp.primaryRoom}
+                                              </span>
+                                            </div>
+                                            <div className="text-[11px] text-emerald-800 break-words">
+                                              القاعات المشمولة: {grp.rooms.join('، ')}
+                                            </div>
+                                            {sup ? (
+                                              <div className="flex flex-wrap items-center justify-between gap-2 bg-white rounded-lg p-2 border border-emerald-100">
+                                                <div className="min-w-0 flex-1">
+                                                  <div className="text-xs font-bold text-slate-900 break-words">{sup.student_name}</div>
+                                                  {sup.observer_rank && <div className="text-[10px] text-emerald-700">{sup.observer_rank}</div>}
+                                                </div>
+                                                <div className="flex items-center gap-1 shrink-0">
+                                                  <button onClick={() => toggleAttendance(sup.id, 'present')} className={`p-1.5 rounded-md border ${sup.attendance_status === 'present' ? 'bg-emerald-50 border-emerald-300 text-emerald-600' : 'border-slate-200 text-slate-400'}`} title="حاضر"><Check size={12} /></button>
+                                                  <button onClick={() => toggleAttendance(sup.id, 'absent')} className={`p-1.5 rounded-md border ${sup.attendance_status === 'absent' ? 'bg-red-50 border-red-300 text-red-600' : 'border-slate-200 text-slate-400'}`} title="غائب"><X size={12} /></button>
+                                                  <button onClick={() => toggleAttendance(sup.id, 'pending')} className={`px-2 py-1 rounded-md border text-[10px] font-bold ${sup.attendance_status === 'pending' || !sup.attendance_status ? 'bg-slate-100 border-slate-300 text-slate-600' : 'border-slate-200 text-slate-400'}`}>انتظار</button>
+                                                </div>
+                                              </div>
+                                            ) : (
+                                              <p className="text-[11px] text-amber-700 font-medium italic">بانتظار حجز مشرف من الهيئة التدريسية</p>
+                                            )}
+                                          </div>
+                                        );
+                                      })}
+                                    </div>
+                                  )}
+
                                   <div className="space-y-2">
                                     {roomsList.map((roomName) => {
-                                      const observersInRoom = sortedBookings.filter(b =>
-                                        rooms.length > 0 ? getObserverRoom(slot, b, sortedBookings) === roomName : true
+                                      const observersInRoom = regularBookings.filter(b =>
+                                        rooms.length > 0 ? assignments[b.id]?.roomName === roomName : true
                                       );
                                       return (
                                         <div key={roomName} className="bg-slate-50 rounded-xl p-2.5 space-y-2">
@@ -1334,8 +1486,13 @@ export default function AdminSlots() {
                                               return (
                                                 <div key={b.id} className="flex flex-wrap items-center justify-between gap-2 bg-white rounded-lg p-2 border border-slate-100">
                                                   <div className="min-w-0 flex-1">
-                                                    <div className="text-xs font-bold text-slate-800 break-words">{b.student_name}</div>
-                                                    <div className="text-[10px] text-slate-400">{studentObj?.university_id || 'مراقب'}</div>
+                                                    <div className="flex flex-wrap items-center gap-1.5">
+                                                      <span className="text-xs font-bold text-slate-800 break-words">{b.student_name}</span>
+                                                      {isTechnicalObserver(b.observer_type) && (
+                                                        <span className="text-[9px] font-bold bg-indigo-50 text-indigo-700 px-1.5 py-0.5 rounded">هيئة فنية (أمين قاعة)</span>
+                                                      )}
+                                                    </div>
+                                                    <div className="text-[10px] text-slate-400">{studentObj?.university_id || getObserverTypeDisplayLabel(b.observer_type)}</div>
                                                   </div>
                                                   <div className="flex items-center gap-1 shrink-0">
                                                     <button
@@ -1397,17 +1554,22 @@ export default function AdminSlots() {
                         </thead>
                         <tbody className="divide-y divide-slate-100">
                           {yearSlots.map((slot) => {
+                            const maxN = getEffectiveRoomsPerSupervisor(globalSettings);
                             const slotBookings = bookings.filter(b => b.slot_id === slot.id);
-                            const current = slotBookings.length;
-                            const required = slot.required_invigilators;
-                            const isFull = current >= required;
-
                             const sortedBookings = [...slotBookings].sort((a, b) => {
                               const timeA = a.createdAt ? new Date(a.createdAt).getTime() : 0;
                               const timeB = b.createdAt ? new Date(b.createdAt).getTime() : 0;
                               if (timeA !== timeB) return timeA - timeB;
                               return a.id.localeCompare(b.id);
                             });
+                            const facultyBookings = sortedBookings.filter(b => isFacultyObserver(b.observer_type));
+                            const regularBookings = sortedBookings.filter(b => !isFacultyObserver(b.observer_type));
+                            const current = regularBookings.length;
+                            const required = slot.required_invigilators;
+                            const requiredSupervisors = getRequiredSupervisorsCount(slot, maxN);
+                            const supervisorGroups = buildSupervisorRoomGroups(slot, maxN);
+                            const assignments = getSlotDistributionAssignments(slot, sortedBookings, maxN);
+                            const isFull = current >= required;
 
                             return (
                               <React.Fragment key={slot.id}>
@@ -1445,17 +1607,24 @@ export default function AdminSlots() {
                                   <td className="px-6 py-4">
                                     <div className="flex flex-col gap-1">
                                       <div className="flex justify-between text-xs mb-1">
-                                        <span className={isFull ? 'text-green-600 font-bold' : 'text-slate-500'}>{current} / {required}</span>
+                                        <span className={isFull ? 'text-green-600 font-bold' : 'text-slate-600 font-semibold'}>
+                                          مراقبون: {current} / {required}
+                                        </span>
                                       </div>
-                                      <div className="w-24 h-1.5 bg-slate-100 rounded-full overflow-hidden mb-2">
+                                      <div className="w-28 h-1.5 bg-slate-100 rounded-full overflow-hidden mb-1">
                                         <div 
                                           className={`h-full transition-all ${isFull ? 'bg-green-500' : 'bg-indigo-500'}`} 
-                                          style={{ width: `${Math.min((current / required) * 100, 100)}%` }}
+                                          style={{ width: `${Math.min((current / Math.max(1, required)) * 100, 100)}%` }}
                                         />
                                       </div>
+                                      {requiredSupervisors > 0 && (
+                                        <div className={`text-[11px] font-bold mb-1 ${facultyBookings.length >= requiredSupervisors ? 'text-emerald-700' : 'text-amber-700'}`}>
+                                          مشرفون: {facultyBookings.length} / {requiredSupervisors}
+                                        </div>
+                                      )}
                                       <div className="flex flex-wrap gap-1">
                                         {sortedBookings.map(b => (
-                                          <span key={b.id} className="text-[10px] bg-slate-100 text-slate-600 px-2 py-0.5 rounded-md flex items-center gap-1">
+                                          <span key={b.id} className={`text-[10px] px-2 py-0.5 rounded-md flex items-center gap-1 ${isFacultyObserver(b.observer_type) ? 'bg-emerald-50 text-emerald-800 border border-emerald-200 font-bold' : 'bg-slate-100 text-slate-600'}`}>
                                             <User size={10} />
                                             {b.student_name}
                                           </span>
@@ -1521,7 +1690,54 @@ export default function AdminSlots() {
                                           </button>
                                         </div>
 
-                                        {/* 3-Column Table */}
+                                        {/* Faculty Supervisors Balanced Zone Groups (Desktop) */}
+                                        {supervisorGroups.length > 0 && (
+                                          <div className="bg-emerald-50/40 border border-emerald-200/80 rounded-2xl p-4 space-y-3">
+                                            <div className="flex flex-wrap items-center justify-between gap-2">
+                                              <span className="text-sm font-extrabold text-emerald-900">
+                                                مشرفو القاعات (أعضاء الهيئة التدريسية (مشرف قاعة) — الحد الأقصى N={maxN} قاعات/مشرف)
+                                              </span>
+                                              <span className="text-xs font-bold bg-white text-emerald-800 border border-emerald-200 px-2.5 py-1 rounded-lg">
+                                                {facultyBookings.length} / {requiredSupervisors} مشرفين
+                                              </span>
+                                            </div>
+                                            <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+                                              {supervisorGroups.map((grp, gIdx) => {
+                                                const sup = facultyBookings[gIdx];
+                                                return (
+                                                  <div key={`${grp.zone}-${gIdx}`} className="bg-white rounded-xl p-3 border border-emerald-100 space-y-2">
+                                                    <div className="flex items-center justify-between gap-2">
+                                                      <span className="text-xs font-extrabold text-emerald-900">{grp.zoneLabel}</span>
+                                                      <span className="text-[11px] font-bold bg-emerald-600 text-white px-2 py-0.5 rounded-md">
+                                                        الرئيسية: {grp.primaryRoom}
+                                                      </span>
+                                                    </div>
+                                                    <p className="text-[11px] text-slate-600">
+                                                      القاعات المشمولة: <span className="font-bold text-slate-800">{grp.rooms.join('، ')}</span>
+                                                    </p>
+                                                    {sup ? (
+                                                      <div className="flex items-center justify-between gap-2 pt-2 border-t border-slate-100">
+                                                        <div>
+                                                          <div className="text-xs font-bold text-slate-900">{sup.student_name}</div>
+                                                          {sup.observer_rank && <div className="text-[10px] text-emerald-700 font-semibold">{sup.observer_rank}</div>}
+                                                        </div>
+                                                        <div className="flex items-center gap-1">
+                                                          <button onClick={() => toggleAttendance(sup.id, 'present')} title="حاضر" className={`p-1 rounded-md border transition-colors ${sup.attendance_status === 'present' ? 'bg-emerald-50 border-emerald-300 text-emerald-600' : 'border-slate-200 text-slate-400 hover:bg-slate-50'}`}><Check size={12} /></button>
+                                                          <button onClick={() => toggleAttendance(sup.id, 'absent')} title="غائب" className={`p-1 rounded-md border transition-colors ${sup.attendance_status === 'absent' ? 'bg-red-50 border-red-300 text-red-600' : 'border-slate-200 text-slate-400 hover:bg-slate-50'}`}><X size={12} /></button>
+                                                          <button onClick={() => toggleAttendance(sup.id, 'pending')} title="قيد الانتظار" className={`px-1.5 py-0.5 rounded-md border text-[9px] font-bold transition-colors ${sup.attendance_status === 'pending' || !sup.attendance_status ? 'bg-slate-100 border-slate-300 text-slate-600' : 'border-slate-200 text-slate-400 hover:bg-slate-50'}`}>انتظار</button>
+                                                        </div>
+                                                      </div>
+                                                    ) : (
+                                                      <p className="text-[11px] text-amber-700 font-medium italic pt-1 border-t border-slate-100">بانتظار حجز مشرف من الهيئة التدريسية</p>
+                                                    )}
+                                                  </div>
+                                                );
+                                              })}
+                                            </div>
+                                          </div>
+                                        )}
+
+                                        {/* 3-Column Table (Technical Staff & Observers) */}
                                         <div className="overflow-x-auto touch-pan-x border border-slate-100 rounded-xl">
                                           <table className="w-full text-right text-xs min-w-[600px] md:min-w-full">
                                             <thead>
@@ -1536,9 +1752,9 @@ export default function AdminSlots() {
                                                 const rooms = getSlotRooms(slot);
                                                 const roomsList = rooms.length > 0 ? rooms : ['القاعة العامة'];
                                                 return roomsList.flatMap((roomName) => {
-                                                  const observersInRoom = sortedBookings.filter(b => 
+                                                  const observersInRoom = regularBookings.filter(b => 
                                                     rooms.length > 0 
-                                                      ? getObserverRoom(slot, b, sortedBookings) === roomName 
+                                                      ? assignments[b.id]?.roomName === roomName 
                                                       : true
                                                   );
 
@@ -1551,7 +1767,7 @@ export default function AdminSlots() {
                                                     );
                                                   }
 
-                                                  return observersInRoom.map((b, idx) => {
+                                                  return observersInRoom.map((b) => {
                                                     const studentObj = students.find(s => s.uid === b.student_id);
                                                     return (
                                                       <tr key={b.id} className="hover:bg-slate-50/60 transition-colors">
@@ -1559,8 +1775,13 @@ export default function AdminSlots() {
                                                           {roomName}
                                                         </td>
                                                         <td className="px-4 py-3 text-slate-800">
-                                                          <div className="font-bold">{b.student_name}</div>
-                                                          <div className="text-[10px] text-slate-400">{studentObj?.university_id || 'مراقب'}</div>
+                                                          <div className="flex items-center gap-1.5">
+                                                            <span className="font-bold">{b.student_name}</span>
+                                                            {isTechnicalObserver(b.observer_type) && (
+                                                              <span className="text-[9px] font-bold bg-indigo-50 text-indigo-700 px-1.5 py-0.5 rounded">هيئة فنية (أمين قاعة)</span>
+                                                            )}
+                                                          </div>
+                                                          <div className="text-[10px] text-slate-400">{studentObj?.university_id || getObserverTypeDisplayLabel(b.observer_type)}</div>
                                                         </td>
                                                         <td className="px-4 py-3">
                                                           <div className="flex items-center gap-1">

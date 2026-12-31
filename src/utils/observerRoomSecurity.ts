@@ -18,7 +18,15 @@ import {
   ObserverRoomVisibilityMode,
   SlotRoomsConfig,
 } from '../types';
-import { getObserverRoom, getSlotRooms } from './roomUtils';
+import {
+  getRequiredSupervisorsCount,
+  getSlotDistributionAssignments,
+} from './roomUtils';
+import {
+  getEffectiveRoomsPerSupervisor,
+  isFacultyObserver,
+  isTechnicalObserver,
+} from './observerRanks';
 
 /** Default timezone offset in minutes: Damascus / Riyadh UTC+3 */
 export const DEFAULT_EXAM_TZ_OFFSET_MINUTES = 180;
@@ -313,30 +321,53 @@ export function isClientEstimateUnlocked(
  * When locked, Firestore Security Rules reject the read with `permission-denied`,
  * ensuring zero room bytes ever reach the client network tab.
  */
+export interface MyObserverRoomResult {
+  unlocked: boolean;
+  roomName: string | null;
+  supervisedRooms: string[];
+  assignmentRole: 'observer' | 'secretary' | 'supervisor' | null;
+}
+
 export async function fetchMyObserverRoom(
   slotId: string,
   studentId: string
-): Promise<{ unlocked: boolean; roomName: string | null }> {
-  if (!slotId || !studentId) return { unlocked: false, roomName: null };
+): Promise<MyObserverRoomResult> {
+  if (!slotId || !studentId) {
+    return { unlocked: false, roomName: null, supervisedRooms: [], assignmentRole: null };
+  }
   try {
     const ref = doc(db, 'observer_assignments', getAssignmentDocId(slotId, studentId));
     const snap = await getDoc(ref);
     if (!snap.exists()) {
-      return { unlocked: false, roomName: null };
+      return { unlocked: false, roomName: null, supervisedRooms: [], assignmentRole: null };
     }
     const data = snap.data();
     const roomName = typeof data?.room_name === 'string' && data.room_name.trim() !== ''
       ? data.room_name.trim()
       : null;
-    return { unlocked: Boolean(roomName), roomName };
+    const rawList = Array.isArray(data?.supervised_rooms)
+      ? data.supervised_rooms.filter((x: any) => typeof x === 'string' && x.trim() !== '')
+      : (roomName ? [roomName] : []);
+    const assignmentRole =
+      data?.assignment_role === 'supervisor' ||
+      data?.assignment_role === 'secretary' ||
+      data?.assignment_role === 'observer'
+        ? data.assignment_role
+        : null;
+    return {
+      unlocked: Boolean(roomName || rawList.length > 0),
+      roomName,
+      supervisedRooms: rawList,
+      assignmentRole,
+    };
   } catch (err: any) {
     const code = err?.code || '';
     // `permission-denied` is the expected server-side lock signal before reveal time
     if (code === 'permission-denied' || String(err?.message || '').toLowerCase().includes('permission')) {
-      return { unlocked: false, roomName: null };
+      return { unlocked: false, roomName: null, supervisedRooms: [], assignmentRole: null };
     }
     console.warn('Could not fetch observer assignment:', err);
-    return { unlocked: false, roomName: null };
+    return { unlocked: false, roomName: null, supervisedRooms: [], assignmentRole: null };
   }
 }
 
@@ -374,9 +405,19 @@ export async function syncSlotSecurityData(params: {
   } = params;
 
   const tzOffset = getEffectiveTzOffset(settings);
+  const roomsPerSupervisor = getEffectiveRoomsPerSupervisor(settings);
   const examStartTs = toExamStartTimestamp(slot.exam_date, slot.start_time, tzOffset);
   const mergedSlot = mergeSlotWithRooms(slot, roomConfig);
-  const rooms = getSlotRooms(mergedSlot);
+  const assignmentsMap = getSlotDistributionAssignments(
+    mergedSlot,
+    slotBookings,
+    roomsPerSupervisor
+  );
+
+  const regularCount = slotBookings.filter((b) => !isFacultyObserver(b.observer_type)).length;
+  const supervisorCount = slotBookings.filter((b) => isFacultyObserver(b.observer_type)).length;
+  const secretaryCount = slotBookings.filter((b) => isTechnicalObserver(b.observer_type)).length;
+  const requiredSupervisors = getRequiredSupervisorsCount(mergedSlot, roomsPerSupervisor);
 
   const ops: Array<(batch: ReturnType<typeof writeBatch>) => void> = [];
 
@@ -393,9 +434,9 @@ export async function syncSlotSecurityData(params: {
     );
   });
 
-  // 2. Update public slot document with authoritative `exam_start_at` UTC Timestamp & occupancy count
+  // 2. Update public slot document with authoritative `exam_start_at` UTC Timestamp & regular count
   const slotUpdatePayload: Record<string, any> = {
-    current_invigilators: slotBookings.length,
+    current_invigilators: regularCount,
   };
   if (examStartTs) {
     slotUpdatePayload.exam_start_at = examStartTs;
@@ -407,28 +448,29 @@ export async function syncSlotSecurityData(params: {
     batch.update(doc(db, 'exam_slots', slotId), slotUpdatePayload);
   });
 
-  // 3. Update public numeric counter in `slot_stats/{slotId}`
+  // 3. Update public numeric-only counters in `slot_stats/{slotId}` (ZERO room names leaked)
   ops.push((batch) => {
     batch.set(doc(db, 'slot_stats', slotId), {
-      count: slotBookings.length,
+      count: regularCount,
+      supervisor_count: supervisorCount,
+      required_supervisors: requiredSupervisors,
+      secretary_count: secretaryCount,
       updated_at: serverTimestamp(),
     });
   });
 
-  // 4. Compute deterministic room assignments and sync `observer_assignments`
-  const sortedBookings = [...slotBookings].sort((a, b) => {
-    const timeA = a.createdAt ? new Date(a.createdAt).getTime() : 0;
-    const timeB = b.createdAt ? new Date(b.createdAt).getTime() : 0;
-    if (timeA !== timeB) return timeA - timeB;
-    return a.id.localeCompare(b.id);
-  });
-
+  // 4. Write deterministic server-gated `observer_assignments` (including full supervised_rooms for faculty)
   const activeDocIds = new Set<string>();
-  sortedBookings.forEach((b) => {
-    const roomName =
-      rooms.length > 0
-        ? getObserverRoom(mergedSlot, b, sortedBookings)
-        : (roomConfig.location?.trim() || 'القاعة العامة');
+  slotBookings.forEach((b) => {
+    const computed = assignmentsMap[b.id] || {
+      roomName: roomConfig.location?.trim() || 'القاعة العامة',
+      supervisedRooms: [roomConfig.location?.trim() || 'القاعة العامة'],
+      assignmentRole: isFacultyObserver(b.observer_type)
+        ? 'supervisor'
+        : isTechnicalObserver(b.observer_type)
+        ? 'secretary'
+        : 'observer',
+    };
     const assignmentId = getAssignmentDocId(slotId, b.student_id);
     activeDocIds.add(assignmentId);
 
@@ -436,7 +478,9 @@ export async function syncSlotSecurityData(params: {
       batch.set(doc(db, 'observer_assignments', assignmentId), {
         slot_id: slotId,
         student_id: b.student_id,
-        room_name: roomName,
+        room_name: computed.roomName,
+        supervised_rooms: computed.supervisedRooms,
+        assignment_role: computed.assignmentRole,
         updated_at: serverTimestamp(),
       });
     });

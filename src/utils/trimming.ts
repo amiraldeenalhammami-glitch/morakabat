@@ -1,6 +1,7 @@
 import { collection, doc, getDoc, getDocs, updateDoc, deleteDoc, query, where } from 'firebase/firestore';
 import { db } from '../firebase';
-import { Booking, ExamSlot, UserProfile } from '../types';
+import { AppSettings, Booking, ExamSlot, UserProfile } from '../types';
+import { getEffectiveRequiredHours } from './observerRanks';
 
 /**
  * Checks if the automated quota trimming script needs to run, and if so, executes it.
@@ -35,7 +36,7 @@ export async function checkAndRunTrimming() {
       });
       
       const targetHours = settings.trim_hours_target || settings.default_required_hours || 16;
-      await executeTrimming(targetHours);
+      await executeTrimming(targetHours, settings as AppSettings);
     }
   } catch (err) {
     console.error('Error during automatic trimming check:', err);
@@ -45,7 +46,7 @@ export async function checkAndRunTrimming() {
 /**
  * Performs the actual trimming of bookings for students exceeding the target hours.
  */
-export async function executeTrimming(targetHours: number) {
+export async function executeTrimming(targetHours: number, settings?: AppSettings | null) {
   try {
     console.log(`Starting trimming to target hours: ${targetHours}`);
     
@@ -70,10 +71,12 @@ export async function executeTrimming(targetHours: number) {
     let totalCancelledCount = 0;
 
     for (const student of students) {
-      // Calculate student's required hours (respect manual hours if set)
-      const required = student.required_hours_mode === 'manual' 
-        ? (student.required_hours ?? targetHours) 
-        : targetHours;
+      // Calculate student's required hours (manual -> rank -> targetHours fallback)
+      const effectiveSettings: Partial<AppSettings> = {
+        ...(settings || {}),
+        default_required_hours: targetHours,
+      };
+      const required = getEffectiveRequiredHours(student, effectiveSettings);
         
       // Filter student's active bookings
       const studentBookings = bookings.filter(b => b.student_id === student.uid && activeSlotIds.has(b.slot_id));

@@ -16,6 +16,8 @@ import {
   syncSlotSecurityData,
   toExamStartTimestamp,
 } from '../utils/observerRoomSecurity';
+import { getEffectiveRequiredHours, isSuperAdminUser } from '../utils/observerRanks';
+import { exportToExcel, ExcelRowInput } from '../utils/excelExport';
 import { 
   Calendar, 
   Settings, 
@@ -219,7 +221,7 @@ export default function OfficerDashboard() {
     const unsubscribeUsers = onSnapshot(collection(db, 'users'), (snapshot) => {
       setStudents(snapshot.docs
         .map(doc => ({ uid: doc.id, ...doc.data() } as UserProfile))
-        .filter(u => u.role === 'student' && u.email !== "amiraldeenalhammami@ab3adacademy.com")
+        .filter(u => u.role === 'student' && !isSuperAdminUser(u))
       );
     });
 
@@ -641,8 +643,7 @@ export default function OfficerDashboard() {
           
           for (const booking of slotBookingsToProcess) {
             const student = students.find(u => u.uid === booking.student_id);
-            const defaultReqHours = settings?.default_required_hours ?? 16;
-            const requiredHours = Number(student?.required_hours_mode === 'manual' ? (student?.required_hours ?? defaultReqHours) : defaultReqHours);
+            const requiredHours = getEffectiveRequiredHours(student, settings);
             
             const studentOtherBookings = bookings.filter(b => b.student_id === booking.student_id && b.slot_id !== existingDeletedSlot.id);
             const otherActiveHours = studentOtherBookings.reduce((sum, b) => {
@@ -793,8 +794,7 @@ export default function OfficerDashboard() {
           
           for (const booking of slotBookingsToProcess) {
             const student = students.find(u => u.uid === booking.student_id);
-            const defaultReqHours = settings?.default_required_hours ?? 16;
-            const requiredHours = Number(student?.required_hours_mode === 'manual' ? (student?.required_hours ?? defaultReqHours) : defaultReqHours);
+            const requiredHours = getEffectiveRequiredHours(student, settings);
             
             const studentOtherBookings = bookings.filter(b => b.student_id === booking.student_id && b.slot_id !== existingDeletedSlot.id);
             const otherActiveHours = studentOtherBookings.reduce((sum, b) => {
@@ -898,29 +898,27 @@ export default function OfficerDashboard() {
     }
   };
 
-  const handleExportSlotsCSV = () => {
-    const headers = ['اسم المادة', 'السنة الدراسية', 'تاريخ المادة', 'وقت البدء', 'مدة الامتحان'];
+  const handleExportSlotsCSV = async () => {
     const years = [1, 2, 3, 4, 5, 6, 7];
+    const rows: ExcelRowInput[] = [];
+    let totalCourses = 0;
+    let totalHours = 0;
 
-    let csvRows: string[] = [];
-    csvRows.push('النسخة النهائية من البرنامج الامتحاني');
-    csvRows.push('');
-    csvRows.push(headers.join(','));
-    
     years.forEach((yr) => {
       const yearSlots = slots
-        .filter(s => s.academic_year === yr && !s.isDeleted)
+        .filter((s) => s.academic_year === yr && !s.isDeleted)
         .sort((a, b) => a.exam_date.localeCompare(b.exam_date));
-        
+
       if (yearSlots.length > 0) {
-        const getCsvYearHeader = (yrNum: number) => {
-          if (yrNum === 6) return 'مواد ماجستير أكاديمي';
-          if (yrNum === 7) return 'مواد ماجستير تأهيل وتخصص';
-          return `مواد السنة ${yearNames[yrNum - 1]}`;
-        };
-        csvRows.push(`--- ${getCsvYearHeader(yr)} ---`);
-        
-        yearSlots.forEach(s => {
+        const yearLabel =
+          yr === 6
+            ? 'مواد ماجستير أكاديمي'
+            : yr === 7
+            ? 'مواد ماجستير تأهيل وتخصص'
+            : `مواد السنة ${yearNames[yr - 1]}`;
+        rows.push({ kind: 'section', label: `${yearLabel} (${yearSlots.length} مادة)` });
+
+        yearSlots.forEach((s) => {
           let duration = s.duration_hours || 2;
           if (!s.duration_hours && s.start_time && s.end_time) {
             try {
@@ -929,34 +927,59 @@ export default function OfficerDashboard() {
               const startMin = parseInt(start[0]) * 60 + parseInt(start[1]);
               const endMin = parseInt(end[0]) * 60 + parseInt(end[1]);
               duration = Math.max(1, Math.round((endMin - startMin) / 60));
-            } catch (e) {
+            } catch {
               duration = 2;
             }
           }
-          
-          const row = [
-            s.course_name,
-            yearNames[yr - 1],
-            s.exam_date,
-            s.start_time,
-            `${duration} ساعات`
-          ];
-          csvRows.push(row.join(','));
+
+          totalCourses += 1;
+          totalHours += duration;
+
+          rows.push({
+            kind: 'data',
+            values: {
+              course_name: s.course_name,
+              academic_year: yearNames[yr - 1],
+              exam_date: s.exam_date,
+              start_time: s.start_time || '-',
+              end_time: s.end_time || '-',
+              duration,
+            },
+          });
         });
-        csvRows.push('');
       }
     });
 
-    const csvContent = csvRows.join('\n');
-    const blob = new Blob(['\ufeff' + csvContent], { type: 'text/csv;charset=utf-8;' });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.setAttribute('href', url);
-    link.setAttribute('download', 'النسخة_النهائية_من_البرنامج_الامتحاني.csv');
-    link.style.visibility = 'hidden';
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
+    if (totalCourses > 0) {
+      rows.push({
+        kind: 'total',
+        values: {
+          course_name: `الإجمالي (${totalCourses} مادة)`,
+          academic_year: '',
+          exam_date: '',
+          start_time: '',
+          end_time: '',
+          duration: totalHours,
+        },
+      });
+    }
+
+    await exportToExcel({
+      fileName: 'النسخة_النهائية_من_البرنامج_الامتحاني',
+      sheetName: 'البرنامج الامتحاني',
+      title: 'النسخة النهائية من البرنامج الامتحاني',
+      summaryText: `إجمالي المواد: ${totalCourses} مادة   |   إجمالي ساعات المراقبة المحسوبة: ${totalHours} ساعة`,
+      theme: 'navy',
+      columns: [
+        { header: 'اسم المادة', key: 'course_name', align: 'right', minWidth: 28, maxWidth: 46 },
+        { header: 'السنة الدراسية', key: 'academic_year', align: 'center', minWidth: 20 },
+        { header: 'تاريخ المادة', key: 'exam_date', align: 'center', minWidth: 16 },
+        { header: 'وقت البدء', key: 'start_time', align: 'center', minWidth: 14 },
+        { header: 'وقت الانتهاء', key: 'end_time', align: 'center', minWidth: 14 },
+        { header: 'الساعات المحسوبة كمراقبة', key: 'duration', align: 'center', minWidth: 22, numFmt: '0" ساعة"' },
+      ],
+      rows,
+    });
   };
 
   const getRoomsSummary = (slot: ExamSlot) => {

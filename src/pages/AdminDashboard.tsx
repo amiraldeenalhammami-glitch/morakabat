@@ -7,8 +7,17 @@ import { handleFirestoreError, OperationType } from '../utils/errorHandlers';
 import { Users, Calendar, Clock, CheckCircle, ArrowRight, Download, X, Sparkles, ShieldCheck, AlertCircle, UserMinus } from 'lucide-react';
 import { Link } from 'react-router-dom';
 import { usePWA } from '../hooks/usePWA';
-import { getSlotRooms, getObserverRoom } from '../utils/roomUtils';
+import { getSlotRooms, getSlotDistributionAssignments } from '../utils/roomUtils';
 import { mergeSlotWithRooms } from '../utils/observerRoomSecurity';
+import {
+  getEffectiveRequiredHours,
+  getEffectiveRoomsPerSupervisor,
+  isEmployeeObserver,
+  isFacultyObserver,
+  isSuperAdminUser,
+  isTechnicalObserver,
+} from '../utils/observerRanks';
+import { exportToExcel, ExcelRowInput } from '../utils/excelExport';
 
 export default function AdminDashboard() {
   const { user, profile } = useAuth();
@@ -57,7 +66,7 @@ export default function AdminDashboard() {
     const unsubscribeStudents = onSnapshot(query(collection(db, 'users')), (snapshot) => {
       setStudents(snapshot.docs
         .map(doc => ({ uid: doc.id, ...doc.data() } as UserProfile))
-        .filter(u => u.role === 'student' && u.email !== "amiraldeenalhammami@ab3adacademy.com")
+        .filter(u => u.role === 'student' && !isSuperAdminUser(u))
       );
       setLoading(false);
     }, (error) => {
@@ -111,18 +120,19 @@ export default function AdminDashboard() {
         return a.id.localeCompare(b.id);
       });
 
-      sortedBookings.forEach(b => {
-        const type = b.observer_type || 'طالب دراسات';
+      const regularBookings = sortedBookings.filter(b => !isFacultyObserver(b.observer_type));
+
+      regularBookings.forEach(b => {
         let assigned = false;
 
-        if (type === 'أمين قاعة') {
+        if (isTechnicalObserver(b.observer_type)) {
           const targetRoom = roomsState.find(r => !r.hasSecretary && r.assignedCount < limit);
           if (targetRoom) {
             targetRoom.hasSecretary = true;
             targetRoom.assignedCount++;
             assigned = true;
           }
-        } else if (type === 'موظف') {
+        } else if (isEmployeeObserver(b.observer_type)) {
           const targetRoom = roomsState.find(r => !r.hasEmployee && r.assignedCount < limit);
           if (targetRoom) {
             targetRoom.hasEmployee = true;
@@ -200,9 +210,7 @@ export default function AdminDashboard() {
         return acc + (isNaN(h) ? 2 : h);
       }, 0);
 
-    const required = student.required_hours_mode === 'manual' 
-      ? (student.required_hours ?? 16) 
-      : (globalSettings?.default_required_hours ?? 16);
+    const required = getEffectiveRequiredHours(student, globalSettings);
 
     const proctorBookings = bookings.filter(b => b.student_id === student.uid && activeSlotIds.has(b.slot_id));
 
@@ -229,92 +237,180 @@ export default function AdminDashboard() {
   partiallyCoveredProctors.sort((a, b) => a.profile.name.localeCompare(b.profile.name, 'ar'));
   inactiveProctors.sort((a, b) => a.name.localeCompare(b.name, 'ar'));
 
-  // Helper to resolve a booking's assigned room
+  // Helper to resolve a booking's assigned room (showing primary + supervised rooms for faculty)
+  const roomsPerSupervisor = getEffectiveRoomsPerSupervisor(globalSettings);
   const getBookingRoom = (booking: Booking, slot: ExamSlot) => {
     if (!slot) return 'القاعة العامة';
     const bookingsForSlot = bookings.filter(b => b.slot_id === slot.id);
-    return getObserverRoom(slot, booking, bookingsForSlot);
+    const map = getSlotDistributionAssignments(slot, bookingsForSlot, roomsPerSupervisor);
+    const res = map[booking.id];
+    if (!res) return 'غير محدد';
+    if (res.assignmentRole === 'supervisor' && res.supervisedRooms.length > 0) {
+      return `${res.roomName} (رئيسية) | ${res.supervisedRooms.join('، ')}`;
+    }
+    return res.roomName;
   };
 
   // ==================== FOURTH: EXPORT FUNCTION (Part 4) ====================
-  const handleExportCSV = (type: 'completed' | 'partial' | 'inactive') => {
-    let headers: string[] = [];
-    let rows: string[][] = [];
-    let filename = '';
-
+  const handleExportCSV = async (type: 'completed' | 'partial' | 'inactive') => {
     if (type === 'completed') {
-      filename = 'المراقبون_المكتملون.csv';
-      headers = ['اسم المراقب', 'البريد الإلكتروني', 'رقم الهاتف', 'المادة المحجوزة', 'تاريخ المادة', 'القاعة الامتحانية'];
-      fullyCoveredProctors.forEach(p => {
+      const rows: ExcelRowInput[] = [];
+      let totalBookingsCount = 0;
+
+      fullyCoveredProctors.forEach((p) => {
         if (p.bookings.length === 0) {
-          rows.push([
-            p.profile.name,
-            p.profile.email,
-            p.profile.phone || 'غير حدد',
-            'لا يوجد مواد',
-            '-',
-            '-'
-          ]);
+          rows.push({
+            kind: 'data',
+            statusOverride: 'green',
+            values: {
+              name: p.profile.name,
+              email: p.profile.email,
+              phone: p.profile.phone || 'غير محدد',
+              course_name: 'لا يوجد مواد',
+              exam_date: '-',
+              room: '-',
+              status: 'مكتمل',
+            },
+          });
         } else {
-          p.bookings.forEach(b => {
-            const slot = slots.find(s => s.id === b.slot_id);
+          p.bookings.forEach((b) => {
+            totalBookingsCount += 1;
+            const slot = slots.find((s) => s.id === b.slot_id);
             const room = slot ? getBookingRoom(b, slot) : 'القاعة العامة';
-            rows.push([
-              p.profile.name,
-              p.profile.email,
-              p.profile.phone || 'غير محدد',
-              b.course_name,
-              b.exam_date,
-              room
-            ]);
+            rows.push({
+              kind: 'data',
+              statusOverride: 'green',
+              values: {
+                name: p.profile.name,
+                email: p.profile.email,
+                phone: p.profile.phone || 'غير محدد',
+                course_name: b.course_name,
+                exam_date: b.exam_date,
+                room,
+                status: 'مكتمل',
+              },
+            });
           });
         }
       });
-    } else if (type === 'partial') {
-      filename = 'المراقبون_غير_المكتملين.csv';
-      headers = ['اسم المراقب', 'البريد الإلكتروني', 'رقم الهاتف', 'الساعات المطلوبة', 'الساعات المحجوزة', 'الساعات المتبقية', 'المواد المحجوزة'];
-      partiallyCoveredProctors.forEach(p => {
-        const required = p.profile.required_hours_mode === 'manual' 
-          ? (p.profile.required_hours ?? 16) 
-          : (globalSettings?.default_required_hours ?? 16);
-        const bookedNames = p.bookings.map(b => b.course_name).join(' | ') || 'لا يوجد';
-        rows.push([
-          p.profile.name,
-          p.profile.email,
-          p.profile.phone || 'غير محدد',
-          required.toString(),
-          p.bookedHours.toString(),
-          p.remainingHours.toString(),
-          bookedNames
-        ]);
+
+      const totalHours = fullyCoveredProctors.reduce((acc, p) => acc + p.bookedHours, 0);
+
+      await exportToExcel({
+        fileName: 'المراقبون_المكتملون',
+        sheetName: 'المراقبون المكتملون',
+        title: 'قائمة المراقبين المكتملين (أتمّوا نصابهم)',
+        summaryText: `عدد المراقبين المكتملين: ${fullyCoveredProctors.length}   |   إجمالي الحجوزات: ${totalBookingsCount}   |   إجمالي الساعات: ${totalHours} ساعة`,
+        theme: 'emerald',
+        columns: [
+          { header: 'اسم المراقب', key: 'name', align: 'right', minWidth: 24, maxWidth: 38 },
+          { header: 'البريد الإلكتروني', key: 'email', align: 'left', minWidth: 26 },
+          { header: 'رقم الهاتف', key: 'phone', align: 'center', minWidth: 15 },
+          { header: 'المادة المحجوزة', key: 'course_name', align: 'right', minWidth: 24, maxWidth: 40 },
+          { header: 'تاريخ المادة', key: 'exam_date', align: 'center', minWidth: 15 },
+          { header: 'القاعة الامتحانية', key: 'room', align: 'center', minWidth: 18 },
+          { header: 'الحالة', key: 'status', align: 'center', minWidth: 14, isStatus: true },
+        ],
+        rows,
       });
-    } else if (type === 'inactive') {
-      filename = 'المراقبون_غير_النشطين.csv';
-      headers = ['اسم المراقب', 'البريد الإلكتروني', 'رقم الهاتف', 'القسم/التخصص', 'الرقم الجامعي'];
-      inactiveProctors.forEach(p => {
-        rows.push([
-          p.name,
-          p.email,
-          p.phone || 'غير محدد',
-          p.department || 'غير محدد',
-          p.university_id || 'غير محدد'
-        ]);
-      });
+      return;
     }
 
-    const csvContent = [
-      headers.join(','),
-      ...rows.map(r => r.map(val => `"${val.replace(/"/g, '""')}"`).join(','))
-    ].join('\n');
+    if (type === 'partial') {
+      let sumRequired = 0;
+      let sumBooked = 0;
+      let sumRemaining = 0;
 
-    const blob = new Blob([new Uint8Array([0xEF, 0xBB, 0xBF]), csvContent], { type: 'text/csv;charset=utf-8;' });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = url;
-    link.setAttribute('download', filename);
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
+      const rows: ExcelRowInput[] = partiallyCoveredProctors.map((p) => {
+        const required = getEffectiveRequiredHours(p.profile, globalSettings);
+        const bookedNames = p.bookings.map((b) => b.course_name).join(' | ') || 'لا يوجد';
+        sumRequired += required;
+        sumBooked += p.bookedHours;
+        sumRemaining += p.remainingHours;
+
+        return {
+          kind: 'data',
+          statusOverride: 'amber',
+          values: {
+            name: p.profile.name,
+            email: p.profile.email,
+            phone: p.profile.phone || 'غير محدد',
+            required_hours: required,
+            booked_hours: p.bookedHours,
+            remaining_hours: p.remainingHours,
+            courses: bookedNames,
+            status: 'غير مكتمل',
+          },
+        };
+      });
+
+      if (partiallyCoveredProctors.length > 0) {
+        rows.push({
+          kind: 'total',
+          values: {
+            name: `الإجمالي (${partiallyCoveredProctors.length} مراقب)`,
+            email: '',
+            phone: '',
+            required_hours: sumRequired,
+            booked_hours: sumBooked,
+            remaining_hours: sumRemaining,
+            courses: '',
+            status: '',
+          },
+        });
+      }
+
+      await exportToExcel({
+        fileName: 'المراقبون_غير_المكتملين',
+        sheetName: 'غير المكتملين',
+        title: 'قائمة المراقبين غير المكتملين',
+        summaryText: `عدد المراقبين غير المكتملين: ${partiallyCoveredProctors.length}   |   المطلوب: ${sumRequired} ساعة   |   المحجوز: ${sumBooked} ساعة   |   المتبقي: ${sumRemaining} ساعة`,
+        theme: 'amber',
+        columns: [
+          { header: 'اسم المراقب', key: 'name', align: 'right', minWidth: 24, maxWidth: 38 },
+          { header: 'البريد الإلكتروني', key: 'email', align: 'left', minWidth: 26 },
+          { header: 'رقم الهاتف', key: 'phone', align: 'center', minWidth: 15 },
+          { header: 'الساعات المطلوبة', key: 'required_hours', align: 'center', minWidth: 16, numFmt: '0' },
+          { header: 'الساعات المحجوزة', key: 'booked_hours', align: 'center', minWidth: 16, numFmt: '0' },
+          { header: 'الساعات المتبقية', key: 'remaining_hours', align: 'center', minWidth: 16, numFmt: '0' },
+          { header: 'المواد المحجوزة', key: 'courses', align: 'right', minWidth: 28, maxWidth: 50 },
+          { header: 'الحالة', key: 'status', align: 'center', minWidth: 14, isStatus: true },
+        ],
+        rows,
+      });
+      return;
+    }
+
+    // inactive
+    const rows: ExcelRowInput[] = inactiveProctors.map((p) => ({
+      kind: 'data',
+      statusOverride: 'rose',
+      values: {
+        name: p.name,
+        email: p.email,
+        phone: p.phone || 'غير محدد',
+        department: p.department || 'غير محدد',
+        university_id: p.university_id || 'غير محدد',
+        status: 'غير نشط',
+      },
+    }));
+
+    await exportToExcel({
+      fileName: 'المراقبون_غير_النشطين',
+      sheetName: 'غير النشطين',
+      title: 'قائمة المراقبين غير النشطين',
+      summaryText: `عدد المراقبين غير النشطين (دون أي حجز فعّال): ${inactiveProctors.length}`,
+      theme: 'rose',
+      columns: [
+        { header: 'اسم المراقب', key: 'name', align: 'right', minWidth: 24, maxWidth: 38 },
+        { header: 'البريد الإلكتروني', key: 'email', align: 'left', minWidth: 26 },
+        { header: 'رقم الهاتف', key: 'phone', align: 'center', minWidth: 15 },
+        { header: 'القسم/التخصص', key: 'department', align: 'right', minWidth: 20 },
+        { header: 'الرقم الجامعي', key: 'university_id', align: 'center', minWidth: 16 },
+        { header: 'الحالة', key: 'status', align: 'center', minWidth: 14, isStatus: true },
+      ],
+      rows,
+    });
   };
 
   if (loading) {
@@ -330,7 +426,7 @@ export default function AdminDashboard() {
     <div className="space-y-8 text-right" dir="rtl">
       <header className="flex flex-col md:flex-row md:items-center justify-between gap-4">
         <div>
-          <h1 className="text-3xl font-bold text-slate-900">لوحة تحكم المدير</h1>
+          <h1 className="text-3xl font-bold text-slate-900">لوحة تحكم مشرف المراقبين</h1>
           <p className="text-slate-500 mt-1">نظرة عامة على حالة المراقبة والمراقبين</p>
         </div>
         {canInstall && (
@@ -627,9 +723,7 @@ export default function AdminDashboard() {
                 <>
                   <div className="md:hidden space-y-3">
                     {partiallyCoveredProctors.map(({ profile: p, bookedHours, remainingHours, bookings: pb }) => {
-                      const required = p.required_hours_mode === 'manual'
-                        ? (p.required_hours ?? 16)
-                        : (globalSettings?.default_required_hours ?? 16);
+                      const required = getEffectiveRequiredHours(p, globalSettings);
                       return (
                         <div key={p.uid} className="bg-slate-50 rounded-2xl p-4 border border-slate-100 space-y-2.5">
                           <div className="font-bold text-slate-900 text-sm break-words">{p.name}</div>
@@ -666,9 +760,7 @@ export default function AdminDashboard() {
                       </thead>
                       <tbody className="bg-white divide-y divide-slate-100">
                         {partiallyCoveredProctors.map(({ profile: p, bookedHours, remainingHours, bookings: pb }) => {
-                          const required = p.required_hours_mode === 'manual'
-                            ? (p.required_hours ?? 16)
-                            : (globalSettings?.default_required_hours ?? 16);
+                          const required = getEffectiveRequiredHours(p, globalSettings);
                           return (
                             <tr key={p.uid} className="hover:bg-slate-50/40 transition-colors">
                               <td className="px-6 py-4 whitespace-nowrap text-sm font-bold text-slate-900">{p.name}</td>
@@ -806,9 +898,7 @@ export default function AdminDashboard() {
               const studentHours = studentBookings
                 .filter(b => b.student_id === student.uid)
                 .reduce((acc, curr) => acc + curr.booked_hours, 0);
-              const required = student.required_hours_mode === 'manual' 
-                ? (student.required_hours ?? 16) 
-                : (globalSettings?.default_required_hours ?? 16);
+              const required = getEffectiveRequiredHours(student, globalSettings);
               const progress = Math.min(100, (studentHours / required) * 100);
 
               return (

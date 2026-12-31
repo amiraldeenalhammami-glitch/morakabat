@@ -8,6 +8,13 @@ import { uploadToCloudinary } from '../utils/cloudinary';
 import { Logo } from '../components/Logo';
 import { DeveloperFooter } from '../components/DeveloperFooter';
 import { useAuth } from '../contexts/AuthContext';
+import {
+  CANONICAL_OBSERVER_TYPES,
+  getObserverTypeDisplayLabel,
+  getRanksForObserverType,
+  needsObserverRank,
+} from '../utils/observerRanks';
+import { CanonicalObserverType } from '../types';
 
 export default function Register() {
   const { user, isAdmin } = useAuth();
@@ -20,7 +27,8 @@ export default function Register() {
     university_id: '',
     department: '',
     requested_role: 'student' as 'student' | 'admin',
-    observer_type: 'طالب دراسات' as 'طالب دراسات' | 'موظف' | 'أمين قاعة' | 'دكتور مشرف',
+    observer_type: 'طالب دراسات عليا' as CanonicalObserverType,
+    observer_rank: '',
     activation_code: '',
   });
 
@@ -99,7 +107,12 @@ export default function Register() {
     const expectedCode = (globalSettings?.security_code || '').trim();
     const enteredCode = (formData.activation_code || '').trim();
     if (!enteredCode || enteredCode !== expectedCode) {
-      setError('كود تفعيل حساب المشرف غير صحيح. يرجى الحصول عليه من إدارة الكلية لتتمكن من إنشاء الحساب.');
+      setError('كود إنشاء الحسابات الجديدة غير صحيح. يرجى الحصول عليه من إدارة الكلية لتتمكن من إنشاء الحساب.');
+      return;
+    }
+
+    if (formData.requested_role === 'student' && needsObserverRank(formData.observer_type) && !formData.observer_rank) {
+      setError('يرجى اختيار الرتبة الأكاديمية أو الفنية المناسبة لصفتك.');
       return;
     }
 
@@ -148,7 +161,8 @@ export default function Register() {
         admin_note: '',
         student_note: '',
         required_hours: 16, // Default
-        observer_type: formData.requested_role === 'student' ? formData.observer_type : 'طالب دراسات',
+        observer_type: formData.requested_role === 'student' ? formData.observer_type : 'طالب دراسات عليا',
+        observer_rank: formData.requested_role === 'student' && needsObserverRank(formData.observer_type) ? formData.observer_rank : '',
         createdAt: new Date().toISOString(),
         email_verified: false,
       });
@@ -235,8 +249,8 @@ export default function Register() {
                   <Lock size={18} />
                 </div>
                 <div>
-                  <span className="font-bold block text-amber-800">التسجيل وتعديل البيانات مغلق</span>
-                  <p className="mt-1">تم إغلاق تعديل البيانات من قبل الإدارة لاعتماد الحسابات</p>
+                  <span className="font-bold block text-amber-800">التسجيل وتعديل البيانات متوقف مؤقتاً</span>
+                  <p className="mt-1">تم إيقاف تعديل البيانات مؤقتاً لاعتماد الحسابات. إذا احتجت أي مساعدة، يُرجى التواصل مشكوراً مع الإدارة.</p>
                 </div>
               </div>
             )}
@@ -347,7 +361,7 @@ export default function Register() {
               </div>
 
               <div className="md:col-span-2">
-                <label className="block text-sm font-medium text-slate-700 mb-2">كود تفعيل حساب المشرف / المراقب</label>
+                <label className="block text-sm font-medium text-slate-700 mb-2">كود إنشاء الحسابات الجديدة</label>
                 <div className="relative">
                   <Lock className="absolute right-4 top-1/2 -translate-y-1/2 text-slate-400" size={20} />
                   <input
@@ -358,7 +372,7 @@ export default function Register() {
                     value={formData.activation_code}
                     onChange={handleChange}
                     className="w-full pr-12 pl-4 py-3 bg-slate-50 border border-slate-200 rounded-2xl focus:ring-2 focus:ring-indigo-500 outline-none transition-all disabled:opacity-60 disabled:cursor-not-allowed font-sans"
-                    placeholder="أدخل كود التفعيل المعتمد من قبل الإدارة..."
+                    placeholder="أدخل كود إنشاء الحسابات الجديدة..."
                   />
                 </div>
                 <p className="text-xs text-slate-400 mt-1">يجب الحصول على هذا الكود من إدارة الكلية لتفعيل وإتمام عملية تسجيل حسابك.</p>
@@ -389,32 +403,66 @@ export default function Register() {
                         : 'border-slate-100 bg-slate-50 text-slate-500 hover:border-slate-200'
                     } disabled:opacity-50 disabled:cursor-not-allowed`}
                   >
-                    مدير
+                    مشرف المراقبين
                   </button>
                 </div>
               </div>
 
               {formData.requested_role === 'student' && (
-                <div>
-                  <label className="block text-sm font-medium text-slate-700 mb-2">صفة المراقب</label>
-                  <div className="relative">
-                    <select
-                      name="observer_type"
-                      disabled={isLocked}
-                      value={formData.observer_type}
-                      onChange={(e) => setFormData({ ...formData, observer_type: e.target.value as any })}
-                      className="w-full pr-4 pl-10 py-3 bg-slate-50 border border-slate-200 rounded-2xl focus:ring-2 focus:ring-indigo-500 outline-none transition-all appearance-none text-slate-700 font-bold text-sm text-right disabled:opacity-60 disabled:cursor-not-allowed"
-                    >
-                      <option value="طالب دراسات">طالب دراسات</option>
-                      <option value="موظف">موظف</option>
-                      <option value="أمين قاعة">أمين قاعة</option>
-                      <option value="دكتور مشرف">دكتور مشرف</option>
-                    </select>
-                    <div className="pointer-events-none absolute inset-y-0 left-4 flex items-center text-slate-400">
-                      <ChevronDown size={18} />
+                <>
+                  <div>
+                    <label className="block text-sm font-medium text-slate-700 mb-2">صفة المراقب</label>
+                    <div className="relative">
+                      <select
+                        name="observer_type"
+                        disabled={isLocked}
+                        value={formData.observer_type}
+                        onChange={(e) => {
+                          const nextType = e.target.value as CanonicalObserverType;
+                          setFormData({
+                            ...formData,
+                            observer_type: nextType,
+                            observer_rank: '',
+                          });
+                        }}
+                        className="w-full pr-4 pl-10 py-3 bg-slate-50 border border-slate-200 rounded-2xl focus:ring-2 focus:ring-indigo-500 outline-none transition-all appearance-none text-slate-700 font-bold text-sm text-right disabled:opacity-60 disabled:cursor-not-allowed"
+                      >
+                        {CANONICAL_OBSERVER_TYPES.map((typeOption) => (
+                          <option key={typeOption} value={typeOption}>{getObserverTypeDisplayLabel(typeOption)}</option>
+                        ))}
+                      </select>
+                      <div className="pointer-events-none absolute inset-y-0 left-4 flex items-center text-slate-400">
+                        <ChevronDown size={18} />
+                      </div>
                     </div>
                   </div>
-                </div>
+
+                  {needsObserverRank(formData.observer_type) && (
+                    <div className="md:col-span-2">
+                      <label className="block text-sm font-medium text-slate-700 mb-2">
+                        {formData.observer_type === 'عضو هيئة فنية' ? 'رتبة عضو الهيئة الفنية (أمين قاعة)' : 'المرتبة الأكاديمية لعضو الهيئة التدريسية (مشرف قاعة)'}
+                      </label>
+                      <div className="relative">
+                        <select
+                          name="observer_rank"
+                          required
+                          disabled={isLocked}
+                          value={formData.observer_rank}
+                          onChange={(e) => setFormData({ ...formData, observer_rank: e.target.value })}
+                          className="w-full pr-4 pl-10 py-3 bg-slate-50 border border-slate-200 rounded-2xl focus:ring-2 focus:ring-indigo-500 outline-none transition-all appearance-none text-slate-700 font-bold text-sm text-right disabled:opacity-60 disabled:cursor-not-allowed"
+                        >
+                          <option value="">اختر الرتبة...</option>
+                          {getRanksForObserverType(formData.observer_type).map((rank) => (
+                            <option key={rank} value={rank}>{rank}</option>
+                          ))}
+                        </select>
+                        <div className="pointer-events-none absolute inset-y-0 left-4 flex items-center text-slate-400">
+                          <ChevronDown size={18} />
+                        </div>
+                      </div>
+                    </div>
+                  )}
+                </>
               )}
 
               <div className="md:col-span-2 grid grid-cols-1 md:grid-cols-2 gap-6 pt-4 border-t border-slate-100">

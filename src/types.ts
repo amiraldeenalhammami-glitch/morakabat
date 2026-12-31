@@ -1,5 +1,35 @@
-export type UserRole = 'student' | 'admin' | 'exam_officer';
-export type ObserverType = 'طالب دراسات' | 'موظف' | 'أمين قاعة' | 'دكتور مشرف';
+export type UserRole = 'student' | 'admin' | 'vice_dean' | 'dean' | 'exam_officer';
+
+// Includes canonical labels plus legacy values kept intact for non-destructive compatibility
+export type ObserverType =
+  | 'طالب دراسات عليا'
+  | 'طالب دراسات'
+  | 'موظف'
+  | 'عضو هيئة فنية'
+  | 'أمين قاعة'
+  | 'عضو هيئة تدريسية'
+  | 'دكتور مشرف';
+
+export type CanonicalObserverType =
+  | 'طالب دراسات عليا'
+  | 'موظف'
+  | 'عضو هيئة فنية'
+  | 'عضو هيئة تدريسية';
+
+export type TechnicalRank =
+  | 'موظف تم ترقيته لمهمة أمين قاعة'
+  | 'معاون قائم بالأعمال'
+  | 'قائم بالأعمال'
+  | 'مشرف على الأعمال'
+  | 'مدير أعمال';
+
+export type FacultyRank =
+  | 'مدرس متمرن'
+  | 'مدرس'
+  | 'أستاذ مساعد'
+  | 'أستاذ (بروفيسور)';
+
+export type ObserverRank = TechnicalRank | FacultyRank;
 
 export interface UserProfile {
   uid: string;
@@ -19,6 +49,7 @@ export interface UserProfile {
   profile_image_url?: string;
   id_card_image_url?: string;
   observer_type?: ObserverType;
+  observer_rank?: ObserverRank | string;
   email_verified?: boolean;
 }
 
@@ -57,12 +88,17 @@ export interface ObserverAssignment {
   id?: string;
   slot_id: string;
   student_id: string;
-  room_name: string;
+  room_name: string; // Primary room (first room in group for faculty supervisors)
+  supervised_rooms?: string[]; // Full contiguous list of rooms assigned to a faculty supervisor
+  assignment_role?: 'observer' | 'secretary' | 'supervisor';
   updated_at?: any;
 }
 
 export interface SlotStats {
-  count: number;
+  count: number; // Regular observers + technical staff secretaries
+  supervisor_count?: number; // Independent count of booked faculty supervisors
+  required_supervisors?: number; // Computed dynamically from zones & N (no room names leaked)
+  secretary_count?: number;
   updated_at?: any;
 }
 
@@ -74,7 +110,7 @@ export interface ExamSlot {
   end_time: string;
   session_type: 'morning' | 'evening';
   required_invigilators: number;
-  current_invigilators?: number; // Track current bookings
+  current_invigilators?: number; // Track current regular/technical bookings
   location?: string;
   academic_year: 1 | 2 | 3 | 4 | 5 | 6 | 7;
   duration_hours?: number; // Duration of exam in hours (e.g. 1, 2, 3, 4, 5)
@@ -116,6 +152,7 @@ export interface Booking {
   admin_notes?: string;
   createdAt?: string;
   observer_type?: ObserverType;
+  observer_rank?: ObserverRank | string;
 }
 
 export interface AppSettings {
@@ -142,6 +179,12 @@ export interface AppSettings {
   observer_room_unlock_hours?: number;
   observer_room_visibility_mode?: ObserverRoomVisibilityMode;
   exam_timezone_offset_minutes?: number;
+
+  // Vice Dean for Administrative Affairs settings (also accessible to Super Admin)
+  rank_required_hours?: Record<string, number>;
+  faculty_rooms_per_supervisor?: number;
+  faculty_weekly_balance_enabled?: boolean;
+  technical_weekly_balance_enabled?: boolean;
 }
 
 export interface StudentExamResult {

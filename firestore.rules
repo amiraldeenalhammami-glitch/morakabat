@@ -45,18 +45,34 @@ service cloud.firestore {
       return isAuthenticated() && request.auth.uid == userId;
     }
 
-    function isAdmin() {
-      return isAuthenticated() &&
-        (request.auth.uid == "44tKjSuzLiM8bjP5Ot4a51sQuH33" ||
-         (request.auth.token != null && 'email' in request.auth.token && request.auth.token.email == "amiraldeenalhammami@ab3adacademy.com") ||
-         (exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
-          get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'admin'));
-    }
-
     function isSuperAdmin() {
       return isAuthenticated() &&
         (request.auth.uid == "44tKjSuzLiM8bjP5Ot4a51sQuH33" ||
          (request.auth.token != null && 'email' in request.auth.token && request.auth.token.email == "amiraldeenalhammami@ab3adacademy.com"));
+    }
+
+    function isSuperAdminResource(userId) {
+      return userId == "44tKjSuzLiM8bjP5Ot4a51sQuH33" ||
+        ('email' in resource.data && resource.data.email == "amiraldeenalhammami@ab3adacademy.com");
+    }
+
+    function isDean() {
+      return isAuthenticated() &&
+        (exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+         get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'dean');
+    }
+
+    function isViceDean() {
+      return isAuthenticated() &&
+        (exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+         get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'vice_dean');
+    }
+
+    function isAdmin() {
+      return isAuthenticated() &&
+        (isSuperAdmin() ||
+         (exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+          get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role in ['dean', 'vice_dean', 'admin']));
     }
 
     function isExamOfficer() {
@@ -72,7 +88,7 @@ service cloud.firestore {
     function isValidUser(data) {
       return data.name is string && data.name.size() > 0 && data.name.size() < 100 &&
              data.email is string && data.email.matches("^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}$") &&
-             data.role in ['student', 'admin', 'exam_officer'];
+             data.role in ['student', 'admin', 'vice_dean', 'dean', 'exam_officer'];
     }
 
     function isValidExamSlot(data) {
@@ -95,7 +111,9 @@ service cloud.firestore {
       return data.keys().hasAll(requiredFields) &&
              data.slot_id is string && data.slot_id.size() > 0 && data.slot_id.size() <= 128 &&
              data.student_id is string && data.student_id.size() > 0 && data.student_id.size() <= 128 &&
-             data.room_name is string && data.room_name.size() > 0 && data.room_name.size() <= 200;
+             data.room_name is string && data.room_name.size() > 0 && data.room_name.size() <= 200 &&
+             (!('supervised_rooms' in data) || data.supervised_rooms is list) &&
+             (!('assignment_role' in data) || data.assignment_role in ['observer', 'secretary', 'supervisor']);
     }
 
     function isValidSettings(data) {
@@ -110,7 +128,18 @@ service cloud.firestore {
                data.observer_room_visibility_mode in ['auto', 'show', 'hide']) &&
              (!('exam_timezone_offset_minutes' in data) ||
                ((data.exam_timezone_offset_minutes is int || data.exam_timezone_offset_minutes is float) &&
-                data.exam_timezone_offset_minutes >= -720 && data.exam_timezone_offset_minutes <= 840));
+                data.exam_timezone_offset_minutes >= -720 && data.exam_timezone_offset_minutes <= 840)) &&
+             (!('faculty_rooms_per_supervisor' in data) ||
+               ((data.faculty_rooms_per_supervisor is int || data.faculty_rooms_per_supervisor is float) &&
+                data.faculty_rooms_per_supervisor >= 1 && data.faculty_rooms_per_supervisor <= 50)) &&
+             (!('faculty_weekly_balance_enabled' in data) || data.faculty_weekly_balance_enabled is bool) &&
+             (!('technical_weekly_balance_enabled' in data) || data.technical_weekly_balance_enabled is bool) &&
+             (!('rank_required_hours' in data) || data.rank_required_hours is map);
+    }
+
+    function viceDeanSettingsUnchanged() {
+      let keys = ['rank_required_hours', 'faculty_rooms_per_supervisor', 'faculty_weekly_balance_enabled', 'technical_weekly_balance_enabled'];
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(keys);
     }
 
     function areProfilesLocked() {
@@ -170,11 +199,22 @@ service cloud.firestore {
       allow read: if isAuthenticated();
       allow create: if isValidId(userId) && isAuthenticated() && userId == request.auth.uid && request.resource.data.role == 'student';
       allow update: if isValidId(userId) && isAuthenticated() && (userId == request.auth.uid || isAdmin()) &&
+                    (!isSuperAdminResource(userId) || isSuperAdmin()) &&
+                    (!('role' in resource.data) || resource.data.role != 'dean' || isSuperAdmin() || userId == request.auth.uid) &&
+                    (!('role' in resource.data) || resource.data.role != 'vice_dean' || isSuperAdmin() || isDean() || userId == request.auth.uid) &&
                     (request.resource.data.role == resource.data.role ||
-                     isSuperAdmin() ||
-                     (isAdmin() && request.resource.data.role in ['student', 'exam_officer'] && resource.data.role in ['student', 'exam_officer'])) &&
+                     (isSuperAdmin() && request.resource.data.role in ['student', 'exam_officer', 'admin', 'vice_dean', 'dean']) ||
+                     (isDean() &&
+                      request.resource.data.role in ['student', 'exam_officer', 'admin', 'vice_dean'] &&
+                      resource.data.role in ['student', 'exam_officer', 'admin', 'vice_dean']) ||
+                     (isViceDean() &&
+                      request.resource.data.role in ['student', 'exam_officer', 'admin'] &&
+                      resource.data.role in ['student', 'exam_officer', 'admin'])) &&
                     (!areProfilesLocked() || isAdmin() || userId != request.auth.uid);
-      allow delete: if isValidId(userId) && isAdmin();
+      allow delete: if isValidId(userId) && isAdmin() &&
+                    !isSuperAdminResource(userId) &&
+                    (resource.data.role != 'dean' || isSuperAdmin()) &&
+                    (resource.data.role != 'vice_dean' || isSuperAdmin() || isDean());
     }
 
     match /exam_slots/{slotId} {
@@ -208,11 +248,18 @@ service cloud.firestore {
       allow update: if isValidId(slotId) && (
         isStaff() ||
         (isAuthenticated() && isRegistrationOpen() &&
-         request.resource.data.diff(resource.data).affectedKeys().hasOnly(['count']) &&
-         request.resource.data.count is int &&
-         request.resource.data.count >= 0 &&
-         (request.resource.data.count == resource.data.count + 1 ||
-          request.resource.data.count == resource.data.count - 1))
+         ((request.resource.data.diff(resource.data).affectedKeys().hasOnly(['count']) &&
+           request.resource.data.count is int &&
+           request.resource.data.count >= 0 &&
+           (request.resource.data.count == resource.data.count + 1 ||
+            request.resource.data.count == resource.data.count - 1)) ||
+          (request.resource.data.diff(resource.data).affectedKeys().hasOnly(['supervisor_count']) &&
+           request.resource.data.supervisor_count is int &&
+           request.resource.data.supervisor_count >= 0 &&
+           ((!('supervisor_count' in resource.data) && request.resource.data.supervisor_count == 1) ||
+            (('supervisor_count' in resource.data) &&
+             (request.resource.data.supervisor_count == resource.data.supervisor_count + 1 ||
+              request.resource.data.supervisor_count == resource.data.supervisor_count - 1))))))
       );
     }
 
@@ -228,10 +275,11 @@ service cloud.firestore {
       allow read: if true;
       allow create: if isSuperAdmin() && isValidSettings(request.resource.data);
       allow update: if isStaff() && isValidSettings(request.resource.data) &&
-                    (!('reset_password' in request.resource.data) ||
-                     !('reset_password' in resource.data) ||
-                     request.resource.data.reset_password == resource.data.reset_password ||
-                     isSuperAdmin());
+                    (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['developer_fb_link']) ||
+                     isSuperAdmin()) &&
+                    (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['reset_password', 'security_code']) ||
+                     isSuperAdmin() || isDean() || isViceDean()) &&
+                    (isSuperAdmin() || isDean() || isViceDean() || viceDeanSettingsUnchanged());
       allow delete: if isSuperAdmin();
     }
 

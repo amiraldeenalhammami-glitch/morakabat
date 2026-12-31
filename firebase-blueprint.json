@@ -10,10 +10,12 @@
         "phone": { "type": "string", "description": "Phone number" },
         "university_id": { "type": "string", "description": "University ID number" },
         "department": { "type": "string", "description": "Department" },
-        "role": { "type": "string", "enum": ["student", "admin", "exam_officer"], "description": "User role" },
+        "role": { "type": "string", "enum": ["student", "admin", "vice_dean", "dean", "exam_officer"], "description": "User role" },
+        "observer_type": { "type": "string", "description": "Observer category" },
+        "observer_rank": { "type": "string", "description": "Academic or technical rank" },
         "photo": { "type": "string", "description": "URL to personal photo" },
         "student_card_image": { "type": "string", "description": "URL to student card image" },
-        "required_hours": { "type": "number", "description": "Required invigilation hours" },
+        "required_hours": { "type": "number", "description": "Manual required invigilation hours override" },
         "admin_note": { "type": "string", "description": "Note from admin about student" },
         "student_note": { "type": "string", "description": "Note from student" },
         "status": { "type": "string", "enum": ["pending", "active", "frozen"], "description": "Account status" }
@@ -57,7 +59,9 @@
       "properties": {
         "slot_id": { "type": "string", "description": "Exam slot document ID" },
         "student_id": { "type": "string", "description": "Observer user UID" },
-        "room_name": { "type": "string", "description": "Assigned room name" },
+        "room_name": { "type": "string", "description": "Assigned primary room name" },
+        "supervised_rooms": { "type": "array", "description": "List of rooms supervised by faculty member" },
+        "assignment_role": { "type": "string", "enum": ["observer", "secretary", "supervisor"], "description": "Role inside the exam slot" },
         "updated_at": { "type": "string", "format": "date-time", "description": "Last sync server timestamp" }
       },
       "required": ["slot_id", "student_id", "room_name"]
@@ -67,7 +71,10 @@
       "description": "Public numeric booking count per slot without personal or room details",
       "type": "object",
       "properties": {
-        "count": { "type": "integer", "description": "Current number of bookings for the slot" },
+        "count": { "type": "integer", "description": "Current number of regular/technical bookings for the slot" },
+        "supervisor_count": { "type": "integer", "description": "Current number of faculty supervisor bookings for the slot" },
+        "required_supervisors": { "type": "integer", "description": "Required number of faculty supervisors computed from room zones and N" },
+        "secretary_count": { "type": "integer", "description": "Current number of technical staff (secretary) bookings" },
         "updated_at": { "type": "string", "format": "date-time", "description": "Last update server timestamp" }
       },
       "required": ["count"]
@@ -100,7 +107,11 @@
         "security_code": { "type": "string", "description": "Unified password for sensitive admin actions" },
         "observer_room_unlock_hours": { "type": "number", "description": "Hours before exam start when assigned room is revealed to observers" },
         "observer_room_visibility_mode": { "type": "string", "enum": ["auto", "show", "hide"], "description": "Immediate visibility override mode for observer rooms" },
-        "exam_timezone_offset_minutes": { "type": "number", "description": "University wall-clock timezone offset from UTC in minutes" }
+        "exam_timezone_offset_minutes": { "type": "number", "description": "University wall-clock timezone offset from UTC in minutes" },
+        "rank_required_hours": { "type": "object", "description": "Default required invigilation hours per technical/faculty rank" },
+        "faculty_rooms_per_supervisor": { "type": "number", "description": "Maximum rooms per faculty supervisor within a single zone (N)" },
+        "faculty_weekly_balance_enabled": { "type": "boolean", "description": "Enable weekly cumulative balanced distribution for faculty supervisors" },
+        "technical_weekly_balance_enabled": { "type": "boolean", "description": "Enable weekly cumulative balanced distribution for technical staff" }
       }
     },
     "group_notes": {

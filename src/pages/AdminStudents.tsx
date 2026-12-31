@@ -9,6 +9,17 @@ import SecurityConfirmModal from '../components/SecurityConfirmModal';
 import NoteInputWithModal from '../components/NoteInputWithModal';
 import { SlotRoomsConfig } from '../types';
 import { extractRoomConfig, syncSlotSecurityData } from '../utils/observerRoomSecurity';
+import {
+  CANONICAL_OBSERVER_TYPES,
+  getEffectiveRequiredHours,
+  getObserverTypeDisplayLabel,
+  getRanksForObserverType,
+  getRequiredHoursSource,
+  isSuperAdminUser,
+  needsObserverRank,
+  normalizeObserverType,
+} from '../utils/observerRanks';
+import { exportToExcel, ExcelRowInput } from '../utils/excelExport';
 
 // Admin Note Input Component for better state management
 const AdminNoteInput = ({ 
@@ -31,7 +42,8 @@ const AdminNoteInput = ({
 };
 
 export default function AdminStudents() {
-  const { user, profile, isSuperAdmin } = useAuth();
+  const { user, profile, isSuperAdmin, isDean, isViceDean } = useAuth();
+  const canManageObserverAdmins = isSuperAdmin || isDean || isViceDean;
   const [students, setStudents] = useState<UserProfile[]>([]);
   const [allUsers, setAllUsers] = useState<UserProfile[]>([]);
   const [bookings, setBookings] = useState<Booking[]>([]);
@@ -103,6 +115,10 @@ export default function AdminStudents() {
           exam_start: data.exam_start ?? '',
           exam_end: data.exam_end ?? '',
           default_required_hours: data.default_required_hours ?? 16,
+          rank_required_hours: data.rank_required_hours,
+          faculty_rooms_per_supervisor: data.faculty_rooms_per_supervisor,
+          faculty_weekly_balance_enabled: data.faculty_weekly_balance_enabled,
+          technical_weekly_balance_enabled: data.technical_weekly_balance_enabled,
         });
       }
     }, (error) => {
@@ -118,7 +134,7 @@ export default function AdminStudents() {
     const unsubscribeStudents = onSnapshot(query(collection(db, 'users')), (snapshot) => {
       const users = snapshot.docs.map(doc => ({ uid: doc.id, ...doc.data() } as UserProfile));
       setAllUsers(users);
-      setStudents(users.filter(u => u.role === 'student' && u.email !== "amiraldeenalhammami@ab3adacademy.com"));
+      setStudents(users.filter(u => u.role === 'student' && !isSuperAdminUser(u)));
     }, (error) => {
       handleFirestoreError(error, OperationType.GET, 'users');
     });
@@ -150,104 +166,148 @@ export default function AdminStudents() {
   });
   const studentBookings = activeBookings.filter(b => studentIds.has(b.student_id));
 
-  const handleDownloadCSV = () => {
-    const headers = ['الاسم', 'الرقم الجامعي', 'القسم', 'البريد', 'الهاتف', 'الساعات المنجزة', 'الساعات المطلوبة'];
+  const handleDownloadCSV = async () => {
     const sortedStudents = [...students].sort((a, b) => a.name.localeCompare(b.name, 'ar'));
-    const rows = sortedStudents.map(s => {
+    let totalCompleted = 0;
+    let totalRequired = 0;
+
+    const rows: ExcelRowInput[] = sortedStudents.map((s) => {
       const hours = activeBookings
-        .filter(b => b.student_id === s.uid)
-        .reduce((acc, curr) => acc + curr.booked_hours, 0);
-      return [
-        s.name,
-        s.university_id || '',
-        s.department || '',
-        s.email,
-        s.phone || '',
-        hours,
-        s.required_hours_mode === 'manual' ? (s.required_hours ?? 16) : (globalSettings?.default_required_hours ?? 16)
-      ];
+        .filter((b) => b.student_id === s.uid)
+        .reduce((acc, curr) => acc + Math.abs(Number(curr.booked_hours || 0)), 0);
+      const required = getEffectiveRequiredHours(s, globalSettings);
+      totalCompleted += hours;
+      totalRequired += required;
+      return {
+        kind: 'data',
+        values: {
+          name: s.name,
+          university_id: s.university_id || '-',
+          department: s.department || '-',
+          observer_type: getObserverTypeDisplayLabel(s.observer_type),
+          observer_rank: s.observer_rank || '-',
+          email: s.email,
+          phone: s.phone || '-',
+          completed_hours: hours,
+          required_hours: required,
+        },
+      };
     });
 
-    const csvContent = [
-      headers.join(','),
-      ...rows.map(r => r.join(','))
-    ].join('\n');
+    if (sortedStudents.length > 0) {
+      rows.push({
+        kind: 'total',
+        values: {
+          name: `الإجمالي (${sortedStudents.length} مراقب)`,
+          university_id: '',
+          department: '',
+          observer_type: '',
+          observer_rank: '',
+          email: '',
+          phone: '',
+          completed_hours: totalCompleted,
+          required_hours: totalRequired,
+        },
+      });
+    }
 
-    const blob = new Blob(['\ufeff' + csvContent], { type: 'text/csv;charset=utf-8;' });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.setAttribute('href', url);
-    link.setAttribute('download', 'students_progress.csv');
-    link.style.visibility = 'hidden';
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
+    await exportToExcel({
+      fileName: 'البيانات_الشاملة_للمراقبين',
+      sheetName: 'البيانات الشاملة',
+      title: 'البيانات الشاملة للمراقبين وأعضاء الهيئتين الفنية والتدريسية',
+      summaryText: `إجمالي المراقبين: ${sortedStudents.length}   |   إجمالي الساعات المنجزة: ${totalCompleted} ساعة   |   إجمالي الساعات المطلوبة: ${totalRequired} ساعة`,
+      theme: 'navy',
+      columns: [
+        { header: 'الاسم', key: 'name', align: 'right', minWidth: 24, maxWidth: 38 },
+        { header: 'الرقم الجامعي', key: 'university_id', align: 'center', minWidth: 16 },
+        { header: 'القسم', key: 'department', align: 'right', minWidth: 18 },
+        { header: 'الصفة', key: 'observer_type', align: 'center', minWidth: 26, isStatus: true },
+        { header: 'الرتبة', key: 'observer_rank', align: 'center', minWidth: 18 },
+        { header: 'البريد الإلكتروني', key: 'email', align: 'left', minWidth: 26 },
+        { header: 'الهاتف', key: 'phone', align: 'center', minWidth: 15 },
+        { header: 'الساعات المنجزة', key: 'completed_hours', align: 'center', minWidth: 16, numFmt: '0' },
+        { header: 'الساعات المطلوبة', key: 'required_hours', align: 'center', minWidth: 16, numFmt: '0' },
+      ],
+      rows,
+    });
   };
 
-  const handleDownloadAttendanceReport = () => {
-    const headers = [
-      'اسم المراقب',
-      'الوضع',
-      'القسم',
-      'البريد الإلكتروني',
-      'رقم الهاتف',
-      'الساعات المطلوبة منه',
-      'الساعات التي حجزها ضمن البرنامج',
-      'الساعات التي سجل حضور فيها بالفعل',
-      'نسبة الإنجاز'
-    ];
-    const rows: any[] = [];
+  const handleDownloadAttendanceReport = async () => {
+    const sortedStudents = [...students].sort((a, b) => a.name.localeCompare(b.name, 'ar'));
+    let sumRequired = 0;
+    let sumBooked = 0;
+    let sumAttended = 0;
 
-    students.forEach(s => {
-      // 1. الوضع (Account status/type)
-      let statusType = s.observer_type || '';
-      if (statusType.includes('دراسات')) statusType = 'دراسات';
-      else if (statusType.includes('موظف')) statusType = 'موظف';
-      else if (statusType.includes('أمين قاعة')) statusType = 'أمين قاعة';
-
-      // 2. Bookings for this student
-      const studentBookings = activeBookings.filter(b => b.student_id === s.uid);
-      
-      // 3. الساعات التي حجزها
-      const bookedHours = studentBookings.reduce((sum, b) => sum + Math.abs(Number(b.booked_hours || 0)), 0);
-
-      // 4. الساعات التي حضرها بالفعل (حالة الحضور 'present')
-      const attendedBookings = studentBookings.filter(b => b.attendance_status === 'present');
+    const rows: ExcelRowInput[] = sortedStudents.map((s) => {
+      const statusType = getObserverTypeDisplayLabel(s.observer_type);
+      const userBookings = activeBookings.filter((b) => b.student_id === s.uid);
+      const bookedHours = userBookings.reduce((sum, b) => sum + Math.abs(Number(b.booked_hours || 0)), 0);
+      const attendedBookings = userBookings.filter((b) => b.attendance_status === 'present');
       const attendedHours = attendedBookings.reduce((sum, b) => sum + Math.abs(Number(b.booked_hours || 0)), 0);
-
-      // 5. الساعات المطلوبة منه
-      const requiredHours = Number(s.required_hours_mode === 'manual' ? (s.required_hours ?? 16) : (globalSettings?.default_required_hours ?? 16));
-
-      // 6. نسبة الإنجاز
+      const requiredHours = getEffectiveRequiredHours(s, globalSettings);
       const achievementRate = requiredHours > 0 ? `${Math.round((attendedHours / requiredHours) * 100)}%` : '0%';
 
-      rows.push([
-        s.name,
-        statusType,
-        s.department || '',
-        s.email,
-        s.phone || '',
-        requiredHours,
-        bookedHours,
-        attendedHours,
-        achievementRate
-      ]);
+      sumRequired += requiredHours;
+      sumBooked += bookedHours;
+      sumAttended += attendedHours;
+
+      return {
+        kind: 'data',
+        values: {
+          name: s.name,
+          observer_type: statusType,
+          observer_rank: s.observer_rank || '-',
+          department: s.department || '-',
+          email: s.email,
+          phone: s.phone || '-',
+          required_hours: requiredHours,
+          booked_hours: bookedHours,
+          attended_hours: attendedHours,
+          achievement_rate: achievementRate,
+        },
+      };
     });
 
-    const csvContent = [
-      headers.join(','),
-      ...rows.map(r => r.join(','))
-    ].join('\n');
+    const overallRate = sumRequired > 0 ? `${Math.round((sumAttended / sumRequired) * 100)}%` : '0%';
 
-    const blob = new Blob(['\ufeff' + csvContent], { type: 'text/csv;charset=utf-8;' });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.setAttribute('href', url);
-    link.setAttribute('download', 'observers_attendance_report.csv');
-    link.style.visibility = 'hidden';
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
+    if (sortedStudents.length > 0) {
+      rows.push({
+        kind: 'total',
+        values: {
+          name: `الإجمالي (${sortedStudents.length} مراقب)`,
+          observer_type: '',
+          observer_rank: '',
+          department: '',
+          email: '',
+          phone: '',
+          required_hours: sumRequired,
+          booked_hours: sumBooked,
+          attended_hours: sumAttended,
+          achievement_rate: overallRate,
+        },
+      });
+    }
+
+    await exportToExcel({
+      fileName: 'تقرير_المراقبات_والحضور',
+      sheetName: 'تقرير المراقبات',
+      title: 'تقرير المراقبات والحضور الفعلي',
+      summaryText: `إجمالي المراقبين: ${sortedStudents.length}   |   المطلوب: ${sumRequired} ساعة   |   المحجوز: ${sumBooked} ساعة   |   الحضور الفعلي: ${sumAttended} ساعة   |   الإنجاز العام: ${overallRate}`,
+      theme: 'emerald',
+      columns: [
+        { header: 'اسم المراقب', key: 'name', align: 'right', minWidth: 24, maxWidth: 38 },
+        { header: 'الصفة', key: 'observer_type', align: 'center', minWidth: 26, isStatus: true },
+        { header: 'الرتبة', key: 'observer_rank', align: 'center', minWidth: 18 },
+        { header: 'القسم', key: 'department', align: 'right', minWidth: 18 },
+        { header: 'البريد الإلكتروني', key: 'email', align: 'left', minWidth: 26 },
+        { header: 'رقم الهاتف', key: 'phone', align: 'center', minWidth: 15 },
+        { header: 'الساعات المطلوبة منه', key: 'required_hours', align: 'center', minWidth: 18, numFmt: '0' },
+        { header: 'الساعات التي حجزها ضمن البرنامج', key: 'booked_hours', align: 'center', minWidth: 22, numFmt: '0' },
+        { header: 'الساعات التي سجل حضور فيها بالفعل', key: 'attended_hours', align: 'center', minWidth: 22, numFmt: '0' },
+        { header: 'نسبة الإنجاز', key: 'achievement_rate', align: 'center', minWidth: 14, isStatus: true },
+      ],
+      rows,
+    });
   };
 
   const handleDeleteStudent = async (uid: string) => {
@@ -321,15 +381,15 @@ export default function AdminStudents() {
   };
 
   const handleActivateStudent = async (student: UserProfile) => {
-    if (student.requested_role === 'admin' && !isSuperAdmin) {
-      alert('فقط السوبر أدمن يمكنه الموافقة على طلبات المدراء');
+    if (student.requested_role === 'admin' && !canManageObserverAdmins) {
+      alert('صلاحية الموافقة على طلبات مشرفي المراقبين مخصصة للسوبر أدمن والعميد ونائب العميد فقط.');
       return;
     }
 
     if (student.requested_role === 'admin') {
-      const currentAdmins = allUsers.filter(u => u.role === 'admin' || u.email === "amiraldeenalhammami@ab3adacademy.com").length;
+      const currentAdmins = allUsers.filter(u => u.role === 'admin' && !isSuperAdminUser(u)).length;
       if (currentAdmins >= 5) {
-        alert('لا يمكن تجاوز الحد الأقصى وهو 5 مدراء');
+        alert('لا يمكن تجاوز الحد الأقصى وهو 5 مشرفي مراقبين');
         return;
       }
     }
@@ -355,22 +415,22 @@ export default function AdminStudents() {
     }
 
     const finalToActivate = pendingList.filter(student => {
-      if (student.requested_role === 'admin' && !isSuperAdmin) {
+      if (student.requested_role === 'admin' && !canManageObserverAdmins) {
         return false;
       }
       return true;
     });
 
     if (finalToActivate.length === 0) {
-      alert('لا توجد طلبات معلقة يمكنك تفعيلها (طلبات المدراء تتطلب حساب سوبر أدمن).');
+      alert('لا توجد طلبات معلقة يمكنك تفعيلها (طلبات مشرفي المراقبين تتطلب السوبر أدمن أو العميد أو نائب العميد).');
       return;
     }
 
     const adminsToApprove = finalToActivate.filter(s => s.requested_role === 'admin');
     if (adminsToApprove.length > 0) {
-      const currentAdminsCount = allUsers.filter(u => u.role === 'admin' || u.email === "amiraldeenalhammami@ab3adacademy.com").length;
+      const currentAdminsCount = allUsers.filter(u => u.role === 'admin' && !isSuperAdminUser(u)).length;
       if (currentAdminsCount + adminsToApprove.length > 5) {
-        alert('لا يمكن تجاوز الحد الأقصى وهو 5 مدراء. يرجى تفعيل طلبات المدراء يدوياً.');
+        alert('لا يمكن تجاوز الحد الأقصى وهو 5 مشرفي مراقبين. يرجى تفعيل الطلبات يدوياً.');
         return;
       }
     }
@@ -420,17 +480,26 @@ export default function AdminStudents() {
 
   const handleUpdateObserverType = async (uid: string, type: string) => {
     try {
+      const canonical = normalizeObserverType(type);
+      const targetUser = students.find(s => s.uid === uid);
+      const validRanks = getRanksForObserverType(canonical);
+      const preservedRank = targetUser?.observer_rank && validRanks.includes(targetUser.observer_rank)
+        ? targetUser.observer_rank
+        : '';
+
       await updateDoc(doc(db, 'users', uid), {
-        observer_type: type
+        observer_type: canonical,
+        observer_rank: preservedRank,
       });
       const userBookings = bookings.filter(b => b.student_id === uid);
       const affectedSlotIds = Array.from(new Set(userBookings.map(b => b.slot_id)));
       for (const b of userBookings) {
         await updateDoc(doc(db, 'bookings', b.id), {
-          observer_type: type
+          observer_type: canonical,
+          observer_rank: preservedRank,
         });
       }
-      // Recompute server-gated room assignments because observer_type affects room priority
+      // Recompute server-gated room assignments and supervisor capacities
       for (const slotId of affectedSlotIds) {
         const slot = slots.find(s => s.id === slotId);
         if (!slot || slot.isDeleted) continue;
@@ -439,7 +508,7 @@ export default function AdminStudents() {
           const roomConfig = roomSnap.exists() ? (roomSnap.data() as SlotRoomsConfig) : extractRoomConfig(slot);
           const updatedSlotBookings = bookings
             .filter(b => b.slot_id === slotId)
-            .map(b => (b.student_id === uid ? { ...b, observer_type: type as any } : b));
+            .map(b => (b.student_id === uid ? { ...b, observer_type: canonical as any, observer_rank: preservedRank } : b));
           await syncSlotSecurityData({
             slotId,
             slot,
@@ -451,6 +520,22 @@ export default function AdminStudents() {
         } catch (syncErr) {
           console.warn('Could not resync slot after observer_type change:', syncErr);
         }
+      }
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, `users/${uid}`);
+    }
+  };
+
+  const handleUpdateObserverRank = async (uid: string, rank: string) => {
+    try {
+      await updateDoc(doc(db, 'users', uid), {
+        observer_rank: rank,
+      });
+      const userBookings = bookings.filter(b => b.student_id === uid);
+      for (const b of userBookings) {
+        await updateDoc(doc(db, 'bookings', b.id), {
+          observer_rank: rank,
+        });
       }
     } catch (err) {
       handleFirestoreError(err, OperationType.UPDATE, `users/${uid}`);
@@ -661,9 +746,10 @@ export default function AdminStudents() {
         {filteredStudents.map((student) => {
           const currentStudentBookings = studentBookings.filter(b => b.student_id === student.uid);
           const studentHours = currentStudentBookings.reduce((acc, curr) => acc + curr.booked_hours, 0);
-          const required = student.required_hours_mode === 'manual'
-            ? (student.required_hours ?? 16)
-            : (globalSettings?.default_required_hours ?? 16);
+          const required = getEffectiveRequiredHours(student, globalSettings);
+          const hoursSource = getRequiredHoursSource(student, globalSettings);
+          const canonicalType = normalizeObserverType(student.observer_type);
+          const ranksList = getRanksForObserverType(canonicalType);
           const isExpanded = expandedStudent === student.uid;
 
           return (
@@ -681,7 +767,7 @@ export default function AdminStudents() {
                   <div className="flex flex-wrap items-center gap-1.5">
                     <span className="font-bold text-slate-900 text-sm break-words leading-snug">{student.name}</span>
                     {student.status === 'pending' && student.requested_role === 'admin' && (
-                      <span className="bg-indigo-100 text-indigo-700 text-[10px] px-1.5 py-0.5 rounded-full font-bold">طلب مدير</span>
+                      <span className="bg-indigo-100 text-indigo-700 text-[10px] px-1.5 py-0.5 rounded-full font-bold">طلب مشرف المراقبين</span>
                     )}
                     {student.status === 'pending' && student.requested_role === 'student' && (
                       <span className="bg-emerald-100 text-emerald-700 text-[10px] px-1.5 py-0.5 rounded-full font-bold">طلب مراقب</span>
@@ -713,33 +799,54 @@ export default function AdminStudents() {
                 </button>
               </div>
 
-              {/* University Info & Observer Type */}
-              <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100">
-                <div className="text-xs text-slate-600 min-w-0">
-                  <div className="flex items-center gap-1 font-medium">
-                    <IdCard size={13} className="shrink-0 text-slate-400" />
-                    <span className="break-words">{student.university_id || '-'}</span>
+              {/* University Info & Observer Type + Rank */}
+              <div className="flex flex-col gap-2 pt-2 border-t border-slate-100">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="text-xs text-slate-600 min-w-0">
+                    <div className="flex items-center gap-1 font-medium">
+                      <IdCard size={13} className="shrink-0 text-slate-400" />
+                      <span className="break-words">{student.university_id || '-'}</span>
+                    </div>
+                    {student.department && (
+                      <div className="text-[11px] text-slate-400 break-words mt-0.5">{student.department}</div>
+                    )}
                   </div>
-                  {student.department && (
-                    <div className="text-[11px] text-slate-400 break-words mt-0.5">{student.department}</div>
-                  )}
+                  <div className="relative w-44 shrink-0">
+                    <select
+                      value={canonicalType}
+                      onChange={async (e) => {
+                        await handleUpdateObserverType(student.uid, e.target.value);
+                      }}
+                      className="w-full pr-2.5 pl-6 py-1.5 bg-indigo-50/70 border border-indigo-100 rounded-xl text-xs font-bold text-indigo-700 outline-none appearance-none text-right"
+                    >
+                      {CANONICAL_OBSERVER_TYPES.map((typeOption) => (
+                        <option key={typeOption} value={typeOption}>{getObserverTypeDisplayLabel(typeOption)}</option>
+                      ))}
+                    </select>
+                    <ChevronDown size={12} className="absolute left-2 top-1/2 -translate-y-1/2 text-indigo-600 pointer-events-none" />
+                  </div>
                 </div>
-                <div className="relative w-36 shrink-0">
-                  <select
-                    value={student.observer_type || 'طالب دراسات'}
-                    onChange={async (e) => {
-                      const newType = e.target.value as any;
-                      await handleUpdateObserverType(student.uid, newType);
-                    }}
-                    className="w-full pr-2.5 pl-6 py-1.5 bg-indigo-50/70 border border-indigo-100 rounded-xl text-xs font-bold text-indigo-700 outline-none appearance-none text-right"
-                  >
-                    <option value="طالب دراسات">طالب دراسات</option>
-                    <option value="موظف">موظف</option>
-                    <option value="أمين قاعة">أمين قاعة</option>
-                    <option value="دكتور مشرف">دكتور مشرف</option>
-                  </select>
-                  <ChevronDown size={12} className="absolute left-2 top-1/2 -translate-y-1/2 text-indigo-600 pointer-events-none" />
-                </div>
+                {needsObserverRank(canonicalType) && (
+                  <div className="relative w-full">
+                    <select
+                      value={student.observer_rank || ''}
+                      onChange={async (e) => {
+                        await handleUpdateObserverRank(student.uid, e.target.value);
+                      }}
+                      className={`w-full pr-2.5 pl-6 py-1.5 rounded-xl text-xs font-bold outline-none appearance-none text-right border ${
+                        student.observer_rank
+                          ? 'bg-emerald-50/70 border-emerald-200 text-emerald-800'
+                          : 'bg-amber-50 border-amber-300 text-amber-800'
+                      }`}
+                    >
+                      <option value="">اختر الرتبة...</option>
+                      {ranksList.map((rank) => (
+                        <option key={rank} value={rank}>{rank}</option>
+                      ))}
+                    </select>
+                    <ChevronDown size={12} className="absolute left-2 top-1/2 -translate-y-1/2 text-slate-500 pointer-events-none" />
+                  </div>
+                )}
               </div>
 
               {/* Student Note */}
@@ -756,11 +863,13 @@ export default function AdminStudents() {
                   <div className="flex items-center justify-between gap-2 mb-1">
                     <span className="text-xs font-bold text-slate-900">{studentHours} / {required} ساعة</span>
                     <span className={`text-[10px] font-bold px-1.5 py-0.5 rounded-md ${
-                      student.required_hours_mode === 'manual'
+                      hoursSource === 'manual'
                         ? 'bg-amber-50 text-amber-600 border border-amber-200'
-                        : 'bg-white text-slate-500 border border-slate-200'
+                        : hoursSource === 'rank'
+                          ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                          : 'bg-white text-slate-500 border border-slate-200'
                     }`}>
-                      {student.required_hours_mode === 'manual' ? 'يدوي' : 'افتراضي'}
+                      {hoursSource === 'manual' ? 'يدوي' : hoursSource === 'rank' ? 'حسب الرتبة' : 'افتراضي'}
                     </span>
                   </div>
                   <div className="w-full h-1.5 bg-slate-200 rounded-full overflow-hidden">
@@ -770,7 +879,7 @@ export default function AdminStudents() {
                 <button
                   onClick={() => setEditingHours({
                     uid: student.uid,
-                    hours: student.required_hours || globalSettings?.default_required_hours || 16,
+                    hours: student.required_hours || required,
                     mode: student.required_hours_mode || 'default'
                   })}
                   className="p-2 bg-white border border-slate-200 rounded-xl text-slate-500 hover:text-indigo-600 shrink-0"
@@ -799,10 +908,10 @@ export default function AdminStudents() {
                       )}
                       disabled={updatingStatus === student.uid}
                       className="flex items-center gap-1.5 bg-emerald-50 text-emerald-600 px-3 py-2 rounded-xl text-xs font-bold hover:bg-emerald-100 transition-all disabled:opacity-50"
-                      title={`تفعيل كـ ${student.requested_role === 'admin' ? 'مدير' : 'مراقب'}`}
+                      title={`تفعيل كـ ${student.requested_role === 'admin' ? 'مشرف المراقبين' : 'مراقب'}`}
                     >
                       {updatingStatus === student.uid ? <Loader2 size={14} className="animate-spin" /> : <CheckCircle2 size={14} />}
-                      <span>تفعيل {student.requested_role === 'admin' ? '(مدير)' : ''}</span>
+                      <span>تفعيل {student.requested_role === 'admin' ? '(مشرف المراقبين)' : ''}</span>
                     </button>
                   )}
                   {student.status === 'active' && (
@@ -934,9 +1043,10 @@ export default function AdminStudents() {
             {filteredStudents.map((student) => {
               const currentStudentBookings = studentBookings.filter(b => b.student_id === student.uid);
               const studentHours = currentStudentBookings.reduce((acc, curr) => acc + curr.booked_hours, 0);
-              const required = student.required_hours_mode === 'manual' 
-                ? (student.required_hours ?? 16) 
-                : (globalSettings?.default_required_hours ?? 16);
+              const required = getEffectiveRequiredHours(student, globalSettings);
+              const hoursSource = getRequiredHoursSource(student, globalSettings);
+              const canonicalType = normalizeObserverType(student.observer_type);
+              const ranksList = getRanksForObserverType(canonicalType);
               const isExpanded = expandedStudent === student.uid;
 
               return (
@@ -961,7 +1071,7 @@ export default function AdminStudents() {
                           <span className="font-bold text-slate-900 flex items-center gap-2">
                             {student.name}
                             {student.status === 'pending' && student.requested_role === 'admin' && (
-                              <span className="bg-indigo-100 text-indigo-700 text-[10px] px-1.5 py-0.5 rounded-full font-bold">طلب مدير</span>
+                              <span className="bg-indigo-100 text-indigo-700 text-[10px] px-1.5 py-0.5 rounded-full font-bold">طلب مشرف المراقبين</span>
                             )}
                             {student.status === 'pending' && student.requested_role === 'student' && (
                               <span className="bg-emerald-100 text-emerald-700 text-[10px] px-1.5 py-0.5 rounded-full font-bold">طلب مراقب</span>
@@ -1001,22 +1111,41 @@ export default function AdminStudents() {
                           <span className="flex items-center gap-1 justify-end"><IdCard size={14} /> {student.university_id}</span>
                           <span className="text-xs text-slate-400">{student.department}</span>
                         </div>
-                        <div className="relative w-36 self-end">
+                        <div className="relative w-44 self-end">
                           <select
-                            value={student.observer_type || 'طالب دراسات'}
+                            value={canonicalType}
                             onChange={async (e) => {
-                              const newType = e.target.value as any;
-                              await handleUpdateObserverType(student.uid, newType);
+                              await handleUpdateObserverType(student.uid, e.target.value);
                             }}
                             className="w-full pr-2 pl-6 py-1 bg-indigo-50/50 border border-indigo-100 rounded-lg text-xs font-bold text-indigo-700 outline-none transition-all appearance-none text-right"
                           >
-                            <option value="طالب دراسات">طالب دراسات</option>
-                            <option value="موظف">موظف</option>
-                            <option value="أمين قاعة">أمين قاعة</option>
-                            <option value="دكتور مشرف">دكتور مشرف</option>
+                            {CANONICAL_OBSERVER_TYPES.map((typeOption) => (
+                              <option key={typeOption} value={typeOption}>{getObserverTypeDisplayLabel(typeOption)}</option>
+                            ))}
                           </select>
                           <ChevronDown size={12} className="absolute left-2 top-1/2 -translate-y-1/2 text-indigo-600 pointer-events-none" />
                         </div>
+                        {needsObserverRank(canonicalType) && (
+                          <div className="relative w-44 self-end">
+                            <select
+                              value={student.observer_rank || ''}
+                              onChange={async (e) => {
+                                await handleUpdateObserverRank(student.uid, e.target.value);
+                              }}
+                              className={`w-full pr-2 pl-6 py-1 rounded-lg text-[11px] font-bold outline-none transition-all appearance-none text-right border ${
+                                student.observer_rank
+                                  ? 'bg-emerald-50/70 border-emerald-200 text-emerald-800'
+                                  : 'bg-amber-50 border-amber-300 text-amber-800'
+                              }`}
+                            >
+                              <option value="">اختر الرتبة...</option>
+                              {ranksList.map((rank) => (
+                                <option key={rank} value={rank}>{rank}</option>
+                              ))}
+                            </select>
+                            <ChevronDown size={11} className="absolute left-2 top-1/2 -translate-y-1/2 text-slate-500 pointer-events-none" />
+                          </div>
+                        )}
                       </div>
                     </td>
                     <td className="px-6 py-4">
@@ -1027,17 +1156,19 @@ export default function AdminStudents() {
                             <div className="h-full bg-indigo-600" style={{ width: `${Math.min(100, (studentHours/required)*100)}%` }} />
                           </div>
                           <span className={`text-[9px] mt-1 font-bold px-1 py-0.5 rounded-md self-start ${
-                            student.required_hours_mode === 'manual' 
-                              ? 'bg-amber-50 text-amber-600 border border-amber-200' 
-                              : 'bg-slate-50 text-slate-500 border border-slate-200'
+                            hoursSource === 'manual'
+                              ? 'bg-amber-50 text-amber-600 border border-amber-200'
+                              : hoursSource === 'rank'
+                                ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                                : 'bg-slate-50 text-slate-500 border border-slate-200'
                           }`}>
-                            {student.required_hours_mode === 'manual' ? 'يدوي' : 'افتراضي'}
+                            {hoursSource === 'manual' ? 'يدوي' : hoursSource === 'rank' ? 'حسب الرتبة' : 'افتراضي'}
                           </span>
                         </div>
                         <button 
                           onClick={() => setEditingHours({ 
                             uid: student.uid, 
-                            hours: student.required_hours || globalSettings?.default_required_hours || 16, 
+                            hours: student.required_hours || required, 
                             mode: student.required_hours_mode || 'default' 
                           })}
                           className="p-1 text-slate-400 hover:text-indigo-600"
@@ -1063,10 +1194,10 @@ export default function AdminStudents() {
                             )}
                             disabled={updatingStatus === student.uid}
                             className="flex items-center gap-1.5 bg-emerald-50 text-emerald-600 px-3.5 py-2 rounded-xl text-xs font-bold hover:bg-emerald-100 transition-all disabled:opacity-50 whitespace-nowrap"
-                            title={`تفعيل كـ ${student.requested_role === 'admin' ? 'مدير' : 'مراقب'}`}
+                            title={`تفعيل كـ ${student.requested_role === 'admin' ? 'مشرف المراقبين' : 'مراقب'}`}
                           >
                             {updatingStatus === student.uid ? <Loader2 size={14} className="animate-spin" /> : <CheckCircle2 size={14} />}
-                            <span>تفعيل {student.requested_role === 'admin' ? '(مدير)' : ''}</span>
+                            <span>تفعيل {student.requested_role === 'admin' ? '(مشرف المراقبين)' : ''}</span>
                           </button>
                         )}
                         {student.status === 'active' && (
@@ -1267,7 +1398,7 @@ export default function AdminStudents() {
                   }}
                   className="w-full px-4 py-2.5 bg-slate-50 border border-slate-200 rounded-xl focus:ring-2 focus:ring-indigo-500 outline-none text-sm font-medium"
                 >
-                  <option value="default">افتراضي - Default</option>
+                  <option value="default">تلقائي (حسب الرتبة / الافتراضي)</option>
                   <option value="manual">يدوي - Manual</option>
                 </select>
               </div>
@@ -1279,8 +1410,11 @@ export default function AdminStudents() {
                     type="number"
                     disabled={editingHours.mode === 'default'}
                     value={
-                      editingHours.mode === 'default' 
-                        ? (globalSettings?.default_required_hours || 16) 
+                      editingHours.mode === 'default'
+                        ? getEffectiveRequiredHours(
+                            { ...students.find(s => s.uid === editingHours.uid), required_hours_mode: 'default' },
+                            globalSettings
+                          )
                         : (isNaN(editingHours.hours) ? 0 : editingHours.hours)
                     }
                     onChange={(e) => setEditingHours({ ...editingHours, hours: parseInt(e.target.value) || 0 })}
@@ -1294,7 +1428,7 @@ export default function AdminStudents() {
                 </div>
                 {editingHours.mode === 'default' && (
                   <p className="text-[11px] text-slate-400 mt-1.5 mr-1 leading-relaxed">
-                    يتم قفل الحقل ويأخذ القيمة تلقائياً من الإعدادات العامة ({globalSettings?.default_required_hours} ساعة).
+                    يأخذ تلقائياً الساعات المحددة لرتبة المراقب من إعدادات النائب الإداري، أو القيمة العامة ({globalSettings?.default_required_hours} ساعة) في حال لم تكن له رتبة.
                   </p>
                 )}
               </div>

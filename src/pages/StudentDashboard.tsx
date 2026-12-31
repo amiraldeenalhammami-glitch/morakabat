@@ -18,6 +18,10 @@ import {
   getSlotStartMs,
   isClientEstimateUnlocked,
 } from '../utils/observerRoomSecurity';
+import {
+  formatObserverTypeWithRank,
+  getEffectiveRequiredHours,
+} from '../utils/observerRanks';
 import NoteInputWithModal from '../components/NoteInputWithModal';
 
 export default function StudentDashboard() {
@@ -31,7 +35,7 @@ export default function StudentDashboard() {
   const [trimTimeLeft, setTrimTimeLeft] = useState<string>('');
   const [serverOffsetMs, setServerOffsetMs] = useState<number>(0);
   const [timeTick, setTimeTick] = useState<number>(Date.now());
-  const [myRooms, setMyRooms] = useState<Record<string, { unlocked: boolean; roomName: string | null; checked: boolean }>>({});
+  const [myRooms, setMyRooms] = useState<Record<string, { unlocked: boolean; roomName: string | null; supervisedRooms?: string[]; assignmentRole?: string; checked: boolean }>>({});
 
   // Sync real server time offset from HTTP Date header (zero Firestore writes)
   useEffect(() => {
@@ -86,6 +90,10 @@ export default function StudentDashboard() {
           observer_room_unlock_hours: data.observer_room_unlock_hours,
           observer_room_visibility_mode: data.observer_room_visibility_mode,
           exam_timezone_offset_minutes: data.exam_timezone_offset_minutes,
+          rank_required_hours: data.rank_required_hours,
+          faculty_rooms_per_supervisor: data.faculty_rooms_per_supervisor,
+          faculty_weekly_balance_enabled: data.faculty_weekly_balance_enabled,
+          technical_weekly_balance_enabled: data.technical_weekly_balance_enabled,
         });
       }
     }, (error) => {
@@ -208,7 +216,7 @@ export default function StudentDashboard() {
       return;
     }
 
-    const nextEntries: Record<string, { unlocked: boolean; roomName: string | null; checked: boolean }> = {};
+    const nextEntries: Record<string, { unlocked: boolean; roomName: string | null; supervisedRooms?: string[]; assignmentRole?: string; checked: boolean }> = {};
 
     await Promise.all(
       activeBookings.map(async (b) => {
@@ -227,6 +235,8 @@ export default function StudentDashboard() {
         nextEntries[b.slot_id] = {
           unlocked: res.unlocked,
           roomName: res.roomName,
+          supervisedRooms: res.supervisedRooms,
+          assignmentRole: res.assignmentRole,
           checked: true,
         };
       })
@@ -266,12 +276,16 @@ export default function StudentDashboard() {
       return {
         isUnlocked: true,
         roomName: entry.roomName,
+        supervisedRooms: entry.supervisedRooms || [entry.roomName],
+        assignmentRole: entry.assignmentRole || 'observer',
       };
     }
 
     return {
       isUnlocked: false,
       roomName: null,
+      supervisedRooms: [] as string[],
+      assignmentRole: undefined as string | undefined,
     };
   };
 
@@ -332,7 +346,7 @@ export default function StudentDashboard() {
   };
 
   const totalBookedHours = activeBookings.reduce((acc, curr) => acc + Math.abs(Number(curr.booked_hours || 0)), 0);
-  const requiredHours = Number(profile?.required_hours_mode === 'manual' ? (profile?.required_hours ?? 16) : (globalSettings?.default_required_hours ?? 16));
+  const requiredHours = getEffectiveRequiredHours(profile, globalSettings);
   const remainingHours = Math.max(0, requiredHours - totalBookedHours);
   const progress = Math.min(100, (totalBookedHours / requiredHours) * 100);
 
@@ -352,15 +366,15 @@ export default function StudentDashboard() {
     if (end) end.setHours(23, 59, 59, 999);
 
     if (!globalSettings.registration_open) {
-      return "لايمكنك حجز الفترة الآن لان التسجيل مغلق";
+      return "عذراً، فترة الحجز غير متاحة حالياً. يمكنك المتابعة بمجرد فتح التسجيل من قبل الإدارة.";
     }
 
     if (start && now < start) {
-      return `سيفتح التسجيل في ${globalSettings.registration_start}${end ? ` وسينتهي في ${globalSettings.registration_end}` : ''}`;
+      return `سيُفتح التسجيل قريباً في ${globalSettings.registration_start}${end ? ` ويستمر حتى ${globalSettings.registration_end}` : ''}. نرحّب بمشاركتك!`;
     }
 
     if (end && now > end) {
-      return "لايمكنك حجز الفترة الآن لان التسجيل مغلق (انتهت الفترة)";
+      return "شكراً لاهتمامك! انتهت فترة الحجز المحددة حالياً.";
     }
 
     return null;
@@ -398,7 +412,7 @@ export default function StudentDashboard() {
             <h1 className="text-2xl md:text-3xl font-bold text-slate-900 break-words">مرحباً، {profile?.name}</h1>
             {profile?.observer_type && (
               <span className="bg-indigo-50 text-indigo-700 px-3 py-1 rounded-full text-xs font-bold border border-indigo-200">
-                {profile.observer_type}
+                {formatObserverTypeWithRank(profile.observer_type, profile.observer_rank)}
               </span>
             )}
             {profile?.status === 'active' ? (
@@ -608,10 +622,22 @@ export default function StudentDashboard() {
                     </div>
 
                     {nextOrActiveObs.roomDisplay.isUnlocked ? (
-                      <div className="inline-flex items-center gap-1.5 bg-indigo-600 text-white px-3 py-1 rounded-xl text-xs font-bold mt-1">
-                        <MapPin size={13} />
-                        <span>موقع المراقبة: {nextOrActiveObs.roomDisplay.roomName}</span>
-                      </div>
+                      nextOrActiveObs.roomDisplay.assignmentRole === 'supervisor' && nextOrActiveObs.roomDisplay.supervisedRooms.length > 0 ? (
+                        <div className="bg-emerald-50 border border-emerald-200 text-emerald-950 px-3 py-2 rounded-xl text-xs space-y-1 mt-1.5">
+                          <div className="inline-flex items-center gap-1.5 font-extrabold text-emerald-800">
+                            <MapPin size={13} className="shrink-0" />
+                            <span>القاعة الرئيسية للتواجد الدائم فيها: {nextOrActiveObs.roomDisplay.roomName}</span>
+                          </div>
+                          <p className="text-[11px] font-semibold text-emerald-900 break-words">
+                            القاعات التي تشرف عليها: {nextOrActiveObs.roomDisplay.supervisedRooms.join('، ')}
+                          </p>
+                        </div>
+                      ) : (
+                        <div className="inline-flex items-center gap-1.5 bg-indigo-600 text-white px-3 py-1 rounded-xl text-xs font-bold mt-1">
+                          <MapPin size={13} />
+                          <span>موقع المراقبة: {nextOrActiveObs.roomDisplay.roomName}</span>
+                        </div>
+                      )
                     ) : (
                       <div className="flex items-start gap-2 bg-amber-50 border border-amber-200 text-amber-900 px-3 py-2 rounded-xl text-xs font-semibold leading-relaxed mt-1.5">
                         <Lock size={14} className="shrink-0 mt-0.5 text-amber-600" />
@@ -736,10 +762,22 @@ export default function StudentDashboard() {
                       </div>
 
                       {roomDisplay.isUnlocked ? (
-                        <div className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-indigo-50 text-indigo-700 rounded-xl text-xs font-bold border border-indigo-100 max-w-full">
-                          <MapPin size={14} className="text-indigo-500 shrink-0" />
-                          <span className="break-words">{roomDisplay.roomName}</span>
-                        </div>
+                        roomDisplay.assignmentRole === 'supervisor' && roomDisplay.supervisedRooms.length > 0 ? (
+                          <div className="bg-emerald-50 border border-emerald-200 text-emerald-900 px-3 py-2 rounded-xl text-xs space-y-1">
+                            <div className="flex items-center gap-1.5 font-bold text-emerald-800">
+                              <MapPin size={14} className="shrink-0" />
+                              <span className="break-words">القاعة الرئيسية للتواجد الدائم فيها: {roomDisplay.roomName}</span>
+                            </div>
+                            <p className="text-[11px] font-medium text-emerald-900 break-words">
+                              القاعات التي تشرف عليها: {roomDisplay.supervisedRooms.join('، ')}
+                            </p>
+                          </div>
+                        ) : (
+                          <div className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-indigo-50 text-indigo-700 rounded-xl text-xs font-bold border border-indigo-100 max-w-full">
+                            <MapPin size={14} className="text-indigo-500 shrink-0" />
+                            <span className="break-words">{roomDisplay.roomName}</span>
+                          </div>
+                        )
                       ) : (
                         <div className="flex items-start gap-2 bg-amber-50 border border-amber-200 text-amber-900 px-3 py-2 rounded-xl text-xs font-semibold leading-relaxed">
                           <Lock size={14} className="text-amber-600 shrink-0 mt-0.5" />
@@ -787,10 +825,22 @@ export default function StudentDashboard() {
                           </td>
                           <td className="px-6 py-4">
                             {roomDisplay.isUnlocked ? (
-                              <span className="inline-flex items-center gap-1.5 px-3 py-1 bg-indigo-50/70 text-indigo-700 rounded-full text-xs font-bold border border-indigo-100">
-                                <MapPin size={13} className="text-indigo-500 shrink-0" />
-                                <span>{roomDisplay.roomName}</span>
-                              </span>
+                              roomDisplay.assignmentRole === 'supervisor' && roomDisplay.supervisedRooms.length > 0 ? (
+                                <div className="space-y-1 max-w-[280px]">
+                                  <span className="inline-flex items-center gap-1.5 px-2.5 py-1 bg-emerald-50 text-emerald-800 rounded-lg text-xs font-bold border border-emerald-200">
+                                    <MapPin size={13} className="text-emerald-600 shrink-0" />
+                                    <span>رئيسية: {roomDisplay.roomName}</span>
+                                  </span>
+                                  <p className="text-[11px] text-emerald-900 font-medium break-words">
+                                    القاعات: {roomDisplay.supervisedRooms.join('، ')}
+                                  </p>
+                                </div>
+                              ) : (
+                                <span className="inline-flex items-center gap-1.5 px-3 py-1 bg-indigo-50/70 text-indigo-700 rounded-full text-xs font-bold border border-indigo-100">
+                                  <MapPin size={13} className="text-indigo-500 shrink-0" />
+                                  <span>{roomDisplay.roomName}</span>
+                                </span>
+                              )
                             ) : (
                               <span
                                 title={waitMessage}

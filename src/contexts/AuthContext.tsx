@@ -5,6 +5,7 @@ import { auth, db } from '../firebase';
 import { UserProfile } from '../types';
 import { handleFirestoreError, OperationType } from '../utils/errorHandlers';
 import { AlertCircle, RefreshCw } from 'lucide-react';
+import { isSuperAdminUser } from '../utils/observerRanks';
 
 interface AuthContextType {
   user: User | null;
@@ -12,6 +13,8 @@ interface AuthContextType {
   loading: boolean;
   isAdmin: boolean;
   isSuperAdmin: boolean;
+  isDean: boolean;
+  isViceDean: boolean;
   isExamOfficer: boolean;
 }
 
@@ -21,6 +24,8 @@ const AuthContext = createContext<AuthContextType>({
   loading: true,
   isAdmin: false,
   isSuperAdmin: false,
+  isDean: false,
+  isViceDean: false,
   isExamOfficer: false,
 });
 
@@ -101,13 +106,18 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     };
   }, []);
 
+  const isSuperAdmin = isSuperAdminUser({ uid: user?.uid, email: user?.email });
+  const isDean = profile?.role === 'dean';
+  const isViceDean = profile?.role === 'vice_dean';
+
   const value = {
     user,
     profile,
     loading,
-    isAdmin: profile?.role === 'admin' || 
-             user?.email === "amiraldeenalhammami@ab3adacademy.com",
-    isSuperAdmin: user?.email === "amiraldeenalhammami@ab3adacademy.com",
+    isAdmin: profile?.role === 'admin' || isViceDean || isDean || isSuperAdmin,
+    isSuperAdmin,
+    isDean,
+    isViceDean,
     isExamOfficer: profile?.role === 'exam_officer',
   };
 

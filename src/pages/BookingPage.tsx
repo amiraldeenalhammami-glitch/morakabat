@@ -18,6 +18,13 @@ import {
   getSlotStartMs,
   isClientEstimateUnlocked,
 } from '../utils/observerRoomSecurity';
+import {
+  checkTimeConflict,
+  checkWeeklyBalanceEligibility,
+  getEffectiveRequiredHours,
+  isFacultyObserver,
+  normalizeObserverType,
+} from '../utils/observerRanks';
 
 const safeParseISO = (dateStr: string | undefined | null): Date | null => {
   if (!dateStr) return null;
@@ -35,7 +42,7 @@ export default function BookingPage() {
   const navigate = useNavigate();
   const [slots, setSlots] = useState<ExamSlot[]>([]);
   const [myBookingsRaw, setMyBookingsRaw] = useState<Booking[]>([]);
-  const [slotStats, setSlotStats] = useState<Record<string, number>>({});
+  const [slotStats, setSlotStats] = useState<Record<string, { count: number; supervisor_count: number; required_supervisors?: number }>>({});
   const [loading, setLoading] = useState(true);
   const [actionLoading, setActionLoading] = useState<string | null>(null);
   const [globalSettings, setGlobalSettings] = useState<AppSettings | null>(null);
@@ -44,7 +51,7 @@ export default function BookingPage() {
   const [viewMode, setViewMode] = useState<'calendar' | 'years'>('calendar');
   const [serverOffsetMs, setServerOffsetMs] = useState<number>(0);
   const [timeTick, setTimeTick] = useState<number>(Date.now());
-  const [myRooms, setMyRooms] = useState<Record<string, { unlocked: boolean; roomName: string | null }>>({});
+  const [myRooms, setMyRooms] = useState<Record<string, { unlocked: boolean; roomName: string | null; supervisedRooms?: string[]; assignmentRole?: string }>>({});
   const [alertModal, setAlertModal] = useState<{
     isOpen: boolean;
     title: string;
@@ -109,9 +116,34 @@ export default function BookingPage() {
     return myBookingsRaw.filter(b => slots.some(s => s.id === b.slot_id));
   }, [myBookingsRaw, slots]);
 
-  const getSlotCount = (slot: ExamSlot) => {
-    if (typeof slotStats[slot.id] === 'number') return slotStats[slot.id];
-    return slot.current_invigilators || 0;
+  const isFaculty = isFacultyObserver(profile?.observer_type);
+
+  const getSlotOccupancy = (slot: ExamSlot) => {
+    const stat = slotStats[slot.id];
+    if (isFaculty) {
+      const current = stat?.supervisor_count ?? 0;
+      const hasSyncedSup = typeof stat?.required_supervisors === 'number';
+      const required = hasSyncedSup ? stat!.required_supervisors! : 0;
+      const isFull = hasSyncedSup ? (required > 0 ? current >= required : true) : false;
+      return {
+        current,
+        required,
+        isFull,
+        isFaculty: true,
+        label: hasSyncedSup
+          ? `${current} / ${required} مشرفين`
+          : `${current} مشرف (بانتظار مزامنة السعة)`,
+      };
+    }
+    const current = typeof stat?.count === 'number' ? stat.count : (slot.current_invigilators || 0);
+    const required = slot.required_invigilators;
+    return {
+      current,
+      required,
+      isFull: current >= required,
+      isFaculty: false,
+      label: `${current} / ${required} مراقبين`,
+    };
   };
 
   useEffect(() => {
@@ -153,12 +185,14 @@ export default function BookingPage() {
 
     // Read public numeric occupancy counts only (no names, emails, or room data)
     const unsubscribeStats = onSnapshot(collection(db, 'slot_stats'), (snapshot) => {
-      const counts: Record<string, number> = {};
+      const counts: Record<string, { count: number; supervisor_count: number; required_supervisors?: number }> = {};
       snapshot.docs.forEach(d => {
         const data = d.data();
-        if (typeof data?.count === 'number') {
-          counts[d.id] = data.count;
-        }
+        counts[d.id] = {
+          count: typeof data?.count === 'number' ? data.count : 0,
+          supervisor_count: typeof data?.supervisor_count === 'number' ? data.supervisor_count : 0,
+          required_supervisors: typeof data?.required_supervisors === 'number' ? data.required_supervisors : undefined,
+        };
       });
       setSlotStats(counts);
     }, (error) => {
@@ -209,7 +243,7 @@ export default function BookingPage() {
       return;
     }
 
-    const nextEntries: Record<string, { unlocked: boolean; roomName: string | null }> = {};
+    const nextEntries: Record<string, { unlocked: boolean; roomName: string | null; supervisedRooms?: string[]; assignmentRole?: string }> = {};
     await Promise.all(
       myBookings.map(async (b) => {
         const slot = slots.find(s => s.id === b.slot_id);
@@ -218,7 +252,12 @@ export default function BookingPage() {
           return;
         }
         const res = await fetchMyObserverRoom(slot.id, profile.uid);
-        nextEntries[b.slot_id] = res;
+        nextEntries[b.slot_id] = {
+          unlocked: res.unlocked,
+          roomName: res.roomName,
+          supervisedRooms: res.supervisedRooms,
+          assignmentRole: res.assignmentRole,
+        };
       })
     );
     setMyRooms(nextEntries);
@@ -247,9 +286,14 @@ export default function BookingPage() {
     const entry = myRooms[slot.id];
     const estimatedOpen = isClientEstimateUnlocked(slot, globalSettings, serverNowMs);
     if (estimatedOpen && entry?.unlocked && entry.roomName) {
-      return { isUnlocked: true, roomName: entry.roomName };
+      return {
+        isUnlocked: true,
+        roomName: entry.roomName,
+        supervisedRooms: entry.supervisedRooms || [entry.roomName],
+        assignmentRole: entry.assignmentRole || 'observer',
+      };
     }
-    return { isUnlocked: false, roomName: null };
+    return { isUnlocked: false, roomName: null, supervisedRooms: [], assignmentRole: undefined };
   };
 
   const getRegistrationMessage = () => {
@@ -263,15 +307,15 @@ export default function BookingPage() {
     if (end) end.setHours(23, 59, 59, 999);
 
     if (!globalSettings.registration_open) {
-      return "لايمكنك حجز الفترة الآن لان التسجيل مغلق";
+      return "عذراً، فترة الحجز غير متاحة حالياً. يمكنك المتابعة بمجرد فتح التسجيل من قبل الإدارة.";
     }
 
     if (start && now < start) {
-      return `سيفتح التسجيل في ${globalSettings.registration_start}${end ? ` وسينتهي في ${globalSettings.registration_end}` : ''}`;
+      return `سيُفتح التسجيل قريباً في ${globalSettings.registration_start}${end ? ` ويستمر حتى ${globalSettings.registration_end}` : ''}. نرحّب بمشاركتك!`;
     }
 
     if (end && now > end) {
-      return "لايمكنك حجز الفترة الآن لان التسجيل مغلق (انتهت الفترة)";
+      return "شكراً لاهتمامك! انتهت فترة الحجز المحددة حالياً.";
     }
 
     return null;
@@ -288,18 +332,35 @@ export default function BookingPage() {
     if (!profile) return;
 
     if (!isRegistrationActive()) {
-      showAlert('فترة التسجيل مغلقة', 'عذراً، فترة التسجيل مغلقة حالياً.', 'error');
+      showAlert('فترة الحجز غير متاحة', 'عذراً، فترة الحجز غير متاحة حالياً. يمكنك المتابعة بمجرد فتح الفترة من قبل الإدارة.', 'warning');
       return;
     }
 
-    const currentInvigilators = getSlotCount(slot);
-    if (currentInvigilators >= slot.required_invigilators) {
-      showAlert('الفترة ممتلئة', 'عذراً، اكتمل العدد المطلوب لهذه الفترة. يرجى اختيار فترة أخرى.', 'error');
+    const occupancy = getSlotOccupancy(slot);
+    if (occupancy.isFull) {
+      showAlert(
+        'اكتملت المقاعد المتاحة',
+        isFaculty
+          ? 'شكراً لاهتمامك! اكتمل عدد مشرفي القاعات (أعضاء الهيئة التدريسية) في هذه الفترة حالياً. يرجى التفضّل باختيار فترة أخرى متاحة.'
+          : 'شكراً لاهتمامك! اكتملت المقاعد المتاحة في هذه الفترة حالياً. يرجى التفضّل باختيار فترة أخرى متاحة.',
+        'warning'
+      );
+      return;
+    }
+
+    // Strict time-conflict prevention across ALL observer categories
+    const conflictCheck = checkTimeConflict(slot, myBookings, slots);
+    if (conflictCheck.conflict) {
+      showAlert(
+        'تداخل في التوقيت',
+        conflictCheck.message || 'عذراً، لديك حجز آخر يتداخل مع هذه الفترة الزمنية. يرجى اختيار فترة مختلفة أو تعديل حجزك السابق.',
+        'warning'
+      );
       return;
     }
 
     const totalBookedHours = myBookings.reduce((acc, curr) => acc + Math.abs(Number(curr.booked_hours || 0)), 0);
-    const requiredHours = Number(profile.required_hours_mode === 'manual' ? (profile.required_hours ?? 16) : (globalSettings?.default_required_hours ?? 16));
+    const requiredHours = getEffectiveRequiredHours(profile, globalSettings);
 
     let slotHours = 2;
     if (slot.duration_hours !== undefined) {
@@ -320,9 +381,27 @@ export default function BookingPage() {
 
     if (totalBookedHours >= requiredHours) {
       showAlert(
-        'برنامجك الامتحاني مكتمل',
-        'عذراً، لا يمكنك حجز مواد إضافية لأن برنامجك الامتحاني مكتمل النصاب ومقفل بالكامل.',
-        'error'
+        'اكتمل نصابك الساعي',
+        'أحسنت وشكراً لجهودك! لقد أكملت نصابك الساعي بالكامل، ولست بحاجة لحجز فترات إضافية.',
+        'warning'
+      );
+      return;
+    }
+
+    // Weekly balanced distribution check (Sun–Thu cumulative caps + one-slot grace rule)
+    const weeklyCheck = checkWeeklyBalanceEligibility({
+      profile,
+      settings: globalSettings,
+      targetSlot: slot,
+      myBookings,
+      allSlots: slots,
+      requiredHours,
+    });
+    if (!weeklyCheck.allowed) {
+      showAlert(
+        'التوزيع المتوازن للأسابيع',
+        weeklyCheck.message || 'شكراً لك! لقد أكملت الحد المسموح به لهذا الأسبوع. يرجى التفضّل بإكمال بقية حجوزاتك في الأسبوع التالي.',
+        'warning'
       );
       return;
     }
@@ -330,6 +409,7 @@ export default function BookingPage() {
     const proceedWithBooking = async () => {
       setActionLoading(slot.id);
       try {
+        const canonicalType = normalizeObserverType(profile.observer_type);
         await addDoc(collection(db, 'bookings'), {
           student_id: profile.uid,
           slot_id: slot.id,
@@ -337,14 +417,16 @@ export default function BookingPage() {
           student_name: profile.name,
           course_name: slot.course_name,
           exam_date: slot.exam_date,
-          observer_type: profile.observer_type || 'طالب دراسات',
+          observer_type: canonicalType,
+          observer_rank: profile.observer_rank || '',
           createdAt: new Date(serverNowMs).toISOString()
         });
-        // Atomically increment numeric public counter (never touches room config)
+        // Atomically increment the member's own numeric pool counter (never touches room config)
         try {
-          await updateDoc(doc(db, 'slot_stats', slot.id), {
-            count: increment(1),
-          });
+          await updateDoc(
+            doc(db, 'slot_stats', slot.id),
+            isFaculty ? { supervisor_count: increment(1) } : { count: increment(1) }
+          );
         } catch (statsErr) {
           console.warn('Could not increment slot_stats:', statsErr);
         }
@@ -357,8 +439,8 @@ export default function BookingPage() {
 
     if (totalBookedHours + slotHours > requiredHours) {
       showAlert(
-        'تنويه تجاوز الساعات',
-        'تنويه: عدد ساعات هذه المادة يتجاوز نصابك المتبقي. يسمح لك بحجزها استثنائياً كونها المادة الأخيرة لإغلاق نصابك الساعي بنجاح.',
+        'ملاحظة لطيفة',
+        'ساعات هذه المادة تتجاوز المتبقي من نصابك قليلاً، وقد أتحنا لك حجزها لتتمكّن من إكمال نصابك بمرونة.',
         'warning',
         proceedWithBooking
       );
@@ -369,7 +451,7 @@ export default function BookingPage() {
 
   const handleCancel = async (slotId: string) => {
     if (!isRegistrationActive()) {
-      showAlert('فترة التسجيل مغلقة', 'عذراً، فترة التسجيل مغلقة حالياً. لا يمكنك إلغاء الحجز.', 'error');
+      showAlert('فترة الحجز غير متاحة', 'عذراً، فترة الحجز غير متاحة حالياً. يمكنك تعديل حجوزاتك بمجرد فتح الفترة من قبل الإدارة.', 'warning');
       return;
     }
 
@@ -381,9 +463,11 @@ export default function BookingPage() {
     try {
       await deleteDoc(doc(db, 'bookings', booking.id));
       try {
-        await updateDoc(doc(db, 'slot_stats', slotId), {
-          count: increment(-1),
-        });
+        const cancelIsFaculty = isFacultyObserver(booking.observer_type || profile?.observer_type);
+        await updateDoc(
+          doc(db, 'slot_stats', slotId),
+          cancelIsFaculty ? { supervisor_count: increment(-1) } : { count: increment(-1) }
+        );
       } catch (statsErr) {
         console.warn('Could not decrement slot_stats:', statsErr);
       }
@@ -487,7 +571,7 @@ export default function BookingPage() {
             ) : (
               <span className="flex items-start gap-1.5 text-rose-600 font-medium">
                 <span className="text-rose-500 text-sm shrink-0">●</span>
-                <span className="break-words">{regMessage || 'فترة الحجز مغلقة حالياً. تم قفل كافة حجوزاتك ومنع الإضافة أو الإلغاء.'}</span>
+                <span className="break-words">{regMessage || 'عذراً، فترة الحجز غير متاحة حالياً. يمكنك المتابعة أو تعديل حجوزاتك بمجرد فتح الفترة من قبل الإدارة.'}</span>
               </span>
             )}
           </p>
@@ -652,7 +736,7 @@ export default function BookingPage() {
                     myBooking={myBookings.find(b => b.slot_id === slot.id)}
                     roomDisplay={getRoomDisplay(slot)}
                     waitMessage={waitMessage}
-                    currentInvigilators={getSlotCount(slot)}
+                    occupancy={getSlotOccupancy(slot)}
                     actionLoading={actionLoading}
                     isRegistrationActive={isRegistrationActive()}
                     onBook={handleBook}
@@ -700,7 +784,7 @@ export default function BookingPage() {
                         myBooking={myBookings.find(b => b.slot_id === slot.id)}
                         roomDisplay={getRoomDisplay(slot)}
                         waitMessage={waitMessage}
-                        currentInvigilators={getSlotCount(slot)}
+                        occupancy={getSlotOccupancy(slot)}
                         actionLoading={actionLoading}
                         isRegistrationActive={isRegistrationActive()}
                         onBook={handleBook}
@@ -786,9 +870,9 @@ export default function BookingPage() {
 interface SlotCardProps {
   slot: ExamSlot;
   myBooking?: Booking;
-  roomDisplay: { isUnlocked: boolean; roomName: string | null };
+  roomDisplay: { isUnlocked: boolean; roomName: string | null; supervisedRooms: string[]; assignmentRole?: string };
   waitMessage: string;
-  currentInvigilators: number;
+  occupancy: { current: number; required: number; isFull: boolean; isFaculty: boolean; label: string };
   actionLoading: string | null;
   isRegistrationActive: boolean;
   onBook: (slot: ExamSlot) => void;
@@ -796,9 +880,9 @@ interface SlotCardProps {
   showDate?: boolean;
 }
 
-function SlotCard({ slot, myBooking, roomDisplay, waitMessage, currentInvigilators, actionLoading, isRegistrationActive, onBook, onCancel, showDate }: SlotCardProps) {
+function SlotCard({ slot, myBooking, roomDisplay, waitMessage, occupancy, actionLoading, isRegistrationActive, onBook, onCancel, showDate }: SlotCardProps) {
   const isBooked = Boolean(myBooking);
-  const isFull = currentInvigilators >= slot.required_invigilators;
+  const isFull = occupancy.isFull;
   const yearNames = ['الأولى', 'الثانية', 'الثالثة', 'الرابعة', 'الخامسة', 'ماجستير أكاديمي', 'ماجستير تأهيل وتخصص'];
 
   return (
@@ -859,21 +943,34 @@ function SlotCard({ slot, myBooking, roomDisplay, waitMessage, currentInvigilato
         <div className="flex items-center gap-2.5 text-slate-600">
           <Users size={16} className="text-slate-400 shrink-0" />
           <span className="text-xs">
-            {currentInvigilators} / {slot.required_invigilators} مراقبين
+            {occupancy.label}
             {isFull && !isBooked && (
               <span className="mr-2 text-red-500 font-bold">(اكتمل)</span>
             )}
           </span>
         </div>
 
-        {/* Display Assigned Room (when unlocked by server) or Static Lock Notice */}
+        {/* Display Assigned Room / Supervised Rooms (when unlocked by server) or Static Lock Notice */}
         {isBooked && myBooking && (
           <div className="mt-3 pt-3 border-t border-slate-100 space-y-2.5">
             {roomDisplay.isUnlocked && roomDisplay.roomName ? (
-              <div className="bg-indigo-50/70 border border-indigo-100 p-2.5 rounded-xl flex flex-wrap items-center justify-between gap-2 text-indigo-900 text-xs font-bold">
-                <span className="text-[11px] text-indigo-700 font-semibold">القاعة المخصصة لك:</span>
-                <span className="bg-indigo-600 text-white px-2.5 py-0.5 rounded-lg text-xs break-words">{roomDisplay.roomName}</span>
-              </div>
+              roomDisplay.assignmentRole === 'supervisor' && roomDisplay.supervisedRooms.length > 0 ? (
+                <div className="bg-emerald-50/80 border border-emerald-200 p-3 rounded-xl space-y-2 text-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-1.5">
+                    <span className="text-[11px] font-bold text-emerald-900">القاعة الرئيسية للتواجد الدائم فيها:</span>
+                    <span className="bg-emerald-600 text-white px-2.5 py-0.5 rounded-lg font-bold">{roomDisplay.roomName}</span>
+                  </div>
+                  <div className="text-[11px] text-emerald-800 break-words">
+                    <span className="font-bold">القاعات التي تشرف عليها: </span>
+                    {roomDisplay.supervisedRooms.join('، ')}
+                  </div>
+                </div>
+              ) : (
+                <div className="bg-indigo-50/70 border border-indigo-100 p-2.5 rounded-xl flex flex-wrap items-center justify-between gap-2 text-indigo-900 text-xs font-bold">
+                  <span className="text-[11px] text-indigo-700 font-semibold">القاعة المخصصة لك:</span>
+                  <span className="bg-indigo-600 text-white px-2.5 py-0.5 rounded-lg text-xs break-words">{roomDisplay.roomName}</span>
+                </div>
+              )
             ) : (
               <div className="bg-amber-50 border border-amber-200 p-3 rounded-xl flex items-start gap-2 text-amber-900 text-xs font-semibold leading-relaxed">
                 <Lock size={14} className="text-amber-600 shrink-0 mt-0.5" />
@@ -920,9 +1017,9 @@ function SlotCard({ slot, myBooking, roomDisplay, waitMessage, currentInvigilato
             {actionLoading === slot.id ? (
               <Loader2 className="animate-spin mx-auto" size={18} />
             ) : !isRegistrationActive ? (
-              'التسجيل مغلق'
+              'غير متاح حالياً'
             ) : isFull ? (
-              'اكتمل العدد'
+              'اكتملت المقاعد'
             ) : (
               'حجز الآن'
             )}
