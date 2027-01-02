@@ -23,6 +23,7 @@ import {
   getEffectiveRequiredHours,
 } from '../utils/observerRanks';
 import NoteInputWithModal from '../components/NoteInputWithModal';
+import ObserverSwapHub from '../components/ObserverSwapHub';
 
 export default function StudentDashboard() {
   const { profile, user } = useAuth();
@@ -94,6 +95,8 @@ export default function StudentDashboard() {
           faculty_rooms_per_supervisor: data.faculty_rooms_per_supervisor,
           faculty_weekly_balance_enabled: data.faculty_weekly_balance_enabled,
           technical_weekly_balance_enabled: data.technical_weekly_balance_enabled,
+          swap_max_per_observer: data.swap_max_per_observer,
+          swap_min_hours_before_exam: data.swap_min_hours_before_exam,
         });
       }
     }, (error) => {
@@ -732,9 +735,16 @@ export default function StudentDashboard() {
                   return (
                     <div key={booking.id} className="p-4 space-y-3">
                       <div className="flex items-start justify-between gap-2">
-                        <h4 className="font-bold text-slate-900 text-sm leading-snug break-words flex-1 min-w-0">
-                          {booking.course_name}
-                        </h4>
+                        <div className="flex-1 min-w-0">
+                          <h4 className="font-bold text-slate-900 text-sm leading-snug break-words">
+                            {booking.course_name}
+                          </h4>
+                          {booking.is_swapped && (
+                            <span className="inline-block text-[10px] font-bold text-rose-700 bg-rose-50 border border-rose-200 px-2 py-0.5 rounded-full mt-1">
+                              مبادلة {booking.swapped_with ? `(بديل عن: ${booking.swapped_with})` : ''}
+                            </span>
+                          )}
+                        </div>
                         <div className="shrink-0">
                           {booking.attendance_status === 'present' ? (
                             <span className="inline-flex items-center gap-1 px-2.5 py-1 bg-emerald-50 text-emerald-600 rounded-full text-[11px] font-bold ring-1 ring-emerald-200">
@@ -815,7 +825,16 @@ export default function StudentDashboard() {
 
                       return (
                         <tr key={booking.id} className="hover:bg-slate-50 transition-colors">
-                          <td className="px-6 py-4 font-medium text-slate-900 min-w-[150px] break-words">{booking.course_name}</td>
+                          <td className="px-6 py-4 font-medium text-slate-900 min-w-[150px] break-words">
+                            <div className="flex flex-col items-start gap-1">
+                              <span>{booking.course_name}</span>
+                              {booking.is_swapped && (
+                                <span className="text-[10px] font-bold text-rose-700 bg-rose-50 border border-rose-200 px-2 py-0.5 rounded-full">
+                                  مبادلة {booking.swapped_with ? `(بديل عن: ${booking.swapped_with})` : ''}
+                                </span>
+                              )}
+                            </div>
+                          </td>
                           <td className="px-6 py-4 text-slate-600 whitespace-nowrap">{booking.exam_date}</td>
                           <td className="px-6 py-4 text-slate-600 whitespace-nowrap">
                             <div className="flex flex-col gap-0.5">
@@ -883,6 +902,14 @@ export default function StudentDashboard() {
               </table>
             </div>
           </div>
+
+          {/* Self-Service Invigilation Slot Swap Hub */}
+          <ObserverSwapHub
+            bookings={bookings}
+            slots={slots}
+            globalSettings={globalSettings}
+            serverNowMs={serverNowMs}
+          />
         </>
       )}
     </div>

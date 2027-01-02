@@ -1,11 +1,13 @@
 import React, { useEffect, useState } from 'react';
-import { collection, onSnapshot, addDoc, deleteDoc, doc, updateDoc, getDoc, query, where } from 'firebase/firestore';
+import { collection, onSnapshot, addDoc, deleteDoc, doc, updateDoc, getDoc, query, where, getDocs, serverTimestamp } from 'firebase/firestore';
 import { db } from '../firebase';
 import { useAuth } from '../contexts/AuthContext';
-import { ExamSlot, Booking, AppSettings, UserProfile, RoomRange, SlotRoomsConfig } from '../types';
+import { ExamSlot, Booking, AppSettings, UserProfile, RoomRange, SlotRoomsConfig, ArchiveCycle } from '../types';
 import { handleFirestoreError, OperationType } from '../utils/errorHandlers';
-import { Plus, Trash2, Edit2, X, Check, Calendar, Clock, MapPin, Users, Loader2, User, Download, Shield, AlertCircle, Sparkles, Upload, ChevronDown, HelpCircle, RefreshCw } from 'lucide-react';
+import { logAuditEvent } from '../utils/auditLogger';
+import { Plus, Trash2, Edit2, X, Check, Calendar, Clock, MapPin, Users, Loader2, User, Download, Shield, AlertCircle, Sparkles, Upload, ChevronDown, HelpCircle, RefreshCw, FileText } from 'lucide-react';
 import SecurityConfirmModal from '../components/SecurityConfirmModal';
+import { exportAttendanceSheetToExcel } from '../utils/attendanceSheetExcel';
 import {
   getSlotRooms,
   buildSupervisorRoomGroups,
@@ -817,19 +819,108 @@ export default function AdminSlots() {
 
     try {
       setLoading(true);
-      
+
+      // 1. Fetch active students for the snapshot
+      let activeStudents: UserProfile[] = [];
+      try {
+        const usersSnap = await getDocs(query(collection(db, 'users'), where('status', '==', 'active')));
+        activeStudents = usersSnap.docs
+          .map((d) => ({ uid: d.id, ...d.data() } as UserProfile))
+          .filter((u) => !isSuperAdminUser(u));
+      } catch (userErr) {
+        console.warn('Could not load users for archive snapshot:', userErr);
+      }
+
+      // 2. Compute date range and total hours
+      const validDates = slots.map((s) => s.exam_date).filter(Boolean).sort();
+      const startDate = validDates[0] || '';
+      const endDate = validDates[validDates.length - 1] || '';
+      const totalHours = bookings.reduce((sum, b) => sum + Math.abs(Number(b.booked_hours || 0)), 0);
+
+      const cycleTitle = startDate && endDate
+        ? `الدورة الامتحانية (${startDate} إلى ${endDate})`
+        : `الدورة الامتحانية المؤرشفة بتاريخ ${new Date().toLocaleDateString('ar-SY')}`;
+
+      // 3. Save full Archive Snapshot to 'archives' collection
+      try {
+        const archivePayload: Omit<ArchiveCycle, 'id'> = {
+          cycle_title: cycleTitle,
+          start_date: startDate,
+          end_date: endDate,
+          archived_at: serverTimestamp(),
+          archived_by_uid: user?.uid || '',
+          archived_by_name: profile?.name || 'الإدارة',
+          archived_by_email: user?.email || '',
+          slots_count: slots.length,
+          bookings_count: bookings.length,
+          observers_count: activeStudents.length,
+          total_hours: totalHours,
+          slots_snapshot: slots,
+          bookings_snapshot: bookings,
+          students_snapshot: activeStudents,
+          settings_snapshot: globalSettings || {},
+        };
+        await addDoc(collection(db, 'archives'), archivePayload);
+      } catch (archErr) {
+        console.error('Failed to create archive snapshot before reset:', archErr);
+      }
+
+      // 4. Reset swaps_used for all active users back to 0
+      for (const st of activeStudents) {
+        if (st.swaps_used && st.swaps_used > 0) {
+          try {
+            await updateDoc(doc(db, 'users', st.uid), { swaps_used: 0 });
+          } catch (stErr) {
+            console.warn(`Could not reset swaps_used for ${st.uid}:`, stErr);
+          }
+        }
+      }
+
+      // 5. Cancel any pending swap requests from previous cycle
+      try {
+        const pendingSwapsSnap = await getDocs(query(collection(db, 'swap_requests'), where('status', '==', 'pending')));
+        for (const reqDoc of pendingSwapsSnap.docs) {
+          await updateDoc(reqDoc.ref, { status: 'cancelled' });
+        }
+      } catch (swapErr) {
+        console.warn('Could not cancel pending swap requests:', swapErr);
+      }
+
+      // 6. Delete exam_slots, bookings, and associated slot sub-documents
       for (const slot of slots) {
         await deleteDoc(doc(db, 'exam_slots', slot.id));
+        try {
+          await deleteDoc(doc(db, 'slot_rooms', slot.id));
+        } catch {}
+        try {
+          await deleteDoc(doc(db, 'slot_stats', slot.id));
+        } catch {}
       }
+
       for (const booking of bookings) {
         await deleteDoc(doc(db, 'bookings', booking.id));
       }
+
+      // 7. Auto-compile and publish schedule
       try {
         await compileAndPublishSchedule();
       } catch (compileErr) {
         console.error("Failed to auto-compile schedule after clear:", compileErr);
       }
-      alert('تم تصفير البرنامج بنجاح');
+
+      // 8. Log Audit Event
+      await logAuditEvent(
+        {
+          uid: user?.uid || '',
+          name: profile?.name || 'الإدارة',
+          role: profile?.role || 'admin',
+          email: user?.email || '',
+        },
+        'reset_program',
+        `قام بتصفير البرنامج الامتحاني وحفظ نسخة الأرشيف التلقائية (${slots.length} مادة، ${bookings.length} حجز)`
+      );
+
+      alert(`تم حفظ الأرشيف الكامل وتصفير البرنامج بنجاح! يمكنك مراجعة وتنزيل حزمة تقارير الدورة بصيغة ZIP من تبويب "الأرشيف".`);
     } catch (err) {
       handleFirestoreError(err, OperationType.DELETE, 'exam_slots/all');
     } finally {
@@ -1487,7 +1578,10 @@ export default function AdminSlots() {
                                                 <div key={b.id} className="flex flex-wrap items-center justify-between gap-2 bg-white rounded-lg p-2 border border-slate-100">
                                                   <div className="min-w-0 flex-1">
                                                     <div className="flex flex-wrap items-center gap-1.5">
-                                                      <span className="text-xs font-bold text-slate-800 break-words">{b.student_name}</span>
+                                                      <span className={`text-xs font-bold break-words ${b.is_swapped ? 'text-rose-600' : 'text-slate-800'}`}>{b.student_name}</span>
+                                                      {b.is_swapped && (
+                                                        <span className="text-[9px] font-bold bg-rose-50 text-rose-700 border border-rose-200 px-1.5 py-0.5 rounded">مبادلة</span>
+                                                      )}
                                                       {isTechnicalObserver(b.observer_type) && (
                                                         <span className="text-[9px] font-bold bg-indigo-50 text-indigo-700 px-1.5 py-0.5 rounded">هيئة فنية (أمين قاعة)</span>
                                                       )}
@@ -1532,6 +1626,14 @@ export default function AdminSlots() {
                                     >
                                       <Download size={13} />
                                       <span>تنزيل التوزيع (Excel)</span>
+                                    </button>
+                                    <button
+                                      onClick={() => exportAttendanceSheetToExcel(slot, bookings, globalSettings)}
+                                      className="flex-1 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 font-bold px-3 py-2 rounded-xl text-[11px] flex items-center justify-center gap-1.5 border border-emerald-100"
+                                      title="كشف التفقد للطباعة والتوقيع اليدوي"
+                                    >
+                                      <FileText size={13} />
+                                      <span>كشف التفقد للطباعة</span>
                                     </button>
                                   </div>
                                 </div>
@@ -1624,9 +1726,10 @@ export default function AdminSlots() {
                                       )}
                                       <div className="flex flex-wrap gap-1">
                                         {sortedBookings.map(b => (
-                                          <span key={b.id} className={`text-[10px] px-2 py-0.5 rounded-md flex items-center gap-1 ${isFacultyObserver(b.observer_type) ? 'bg-emerald-50 text-emerald-800 border border-emerald-200 font-bold' : 'bg-slate-100 text-slate-600'}`}>
+                                          <span key={b.id} className={`text-[10px] px-2 py-0.5 rounded-md flex items-center gap-1 ${b.is_swapped ? 'bg-rose-50 text-rose-700 border border-rose-200 font-bold' : isFacultyObserver(b.observer_type) ? 'bg-emerald-50 text-emerald-800 border border-emerald-200 font-bold' : 'bg-slate-100 text-slate-600'}`}>
                                             <User size={10} />
-                                            {b.student_name}
+                                            <span>{b.student_name}</span>
+                                            {b.is_swapped && <span className="text-[9px] font-black text-rose-600">(مبادلة)</span>}
                                           </span>
                                         ))}
                                       </div>
@@ -1718,7 +1821,12 @@ export default function AdminSlots() {
                                                     {sup ? (
                                                       <div className="flex items-center justify-between gap-2 pt-2 border-t border-slate-100">
                                                         <div>
-                                                          <div className="text-xs font-bold text-slate-900">{sup.student_name}</div>
+                                                          <div className="flex items-center gap-1.5">
+                                                            <span className={`text-xs font-bold ${sup.is_swapped ? 'text-rose-600' : 'text-slate-900'}`}>{sup.student_name}</span>
+                                                            {sup.is_swapped && (
+                                                              <span className="text-[9px] font-bold bg-rose-50 text-rose-700 border border-rose-200 px-1.5 py-0.5 rounded">مبادلة</span>
+                                                            )}
+                                                          </div>
                                                           {sup.observer_rank && <div className="text-[10px] text-emerald-700 font-semibold">{sup.observer_rank}</div>}
                                                         </div>
                                                         <div className="flex items-center gap-1">
@@ -1776,7 +1884,10 @@ export default function AdminSlots() {
                                                         </td>
                                                         <td className="px-4 py-3 text-slate-800">
                                                           <div className="flex items-center gap-1.5">
-                                                            <span className="font-bold">{b.student_name}</span>
+                                                            <span className={`font-bold ${b.is_swapped ? 'text-rose-600' : ''}`}>{b.student_name}</span>
+                                                            {b.is_swapped && (
+                                                              <span className="text-[9px] font-bold bg-rose-50 text-rose-700 border border-rose-200 px-1.5 py-0.5 rounded">مبادلة</span>
+                                                            )}
                                                             {isTechnicalObserver(b.observer_type) && (
                                                               <span className="text-[9px] font-bold bg-indigo-50 text-indigo-700 px-1.5 py-0.5 rounded">هيئة فنية (أمين قاعة)</span>
                                                             )}
@@ -1826,6 +1937,16 @@ export default function AdminSlots() {
                                           >
                                             <Download size={14} />
                                             <span>تنزيل حضور وتوزيع المراقبين (Excel)</span>
+                                          </button>
+
+                                          {/* Printable Inspection Sheet */}
+                                          <button
+                                            onClick={() => exportAttendanceSheetToExcel(slot, bookings, globalSettings)}
+                                            className="bg-emerald-50 hover:bg-emerald-100 text-emerald-700 font-bold px-4 py-2.5 rounded-2xl text-xs flex items-center gap-2 transition-all border border-emerald-100 shadow-xs"
+                                            title="تحميل كشف التفقد الميداني الجاهز للطباعة والتوقيع اليدوي"
+                                          >
+                                            <FileText size={14} />
+                                            <span>تحميل كشف التفقد للطباعة (Excel)</span>
                                           </button>
 
                                           {/* Student Hall Distribution */}

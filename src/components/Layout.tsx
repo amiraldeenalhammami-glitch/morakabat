@@ -2,7 +2,7 @@ import React from 'react';
 import { Link, useNavigate, useLocation } from 'react-router-dom';
 import { useAuth } from '../contexts/AuthContext';
 import { auth } from '../firebase';
-import { LogOut, User, LayoutDashboard, Calendar, Users, Settings, Menu, X, Download, Eye } from 'lucide-react';
+import { LogOut, User, LayoutDashboard, Calendar, Users, Settings, Menu, X, Download, Eye, FileText, Archive, ArrowLeftRight } from 'lucide-react';
 import { Logo } from './Logo';
 import { usePWA } from '../hooks/usePWA';
 import { checkAndRunTrimming } from '../utils/trimming';
@@ -46,7 +46,9 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
     ? [
         { name: 'لوحة التحكم', path: '/admin', icon: LayoutDashboard },
         { name: 'البرنامج الامتحاني', path: '/admin/slots', icon: Calendar },
+        { name: 'كشوفات التفقد اليدوي', path: '/admin/attendance-sheets', icon: FileText },
         { name: 'المراقبين', path: '/admin/students', icon: Users },
+        { name: 'الأرشيف', path: '/admin/archives', icon: Archive },
         { name: 'المعاينة الذكية', path: '/admin/preview', icon: Eye },
         { name: 'الإعدادات', path: '/admin/settings', icon: Settings },
       ]

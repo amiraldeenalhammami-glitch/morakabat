@@ -134,7 +134,13 @@ service cloud.firestore {
                 data.faculty_rooms_per_supervisor >= 1 && data.faculty_rooms_per_supervisor <= 50)) &&
              (!('faculty_weekly_balance_enabled' in data) || data.faculty_weekly_balance_enabled is bool) &&
              (!('technical_weekly_balance_enabled' in data) || data.technical_weekly_balance_enabled is bool) &&
-             (!('rank_required_hours' in data) || data.rank_required_hours is map);
+             (!('rank_required_hours' in data) || data.rank_required_hours is map) &&
+             (!('swap_max_per_observer' in data) ||
+               ((data.swap_max_per_observer is int || data.swap_max_per_observer is float) &&
+                data.swap_max_per_observer >= 0 && data.swap_max_per_observer <= 50)) &&
+             (!('swap_min_hours_before_exam' in data) ||
+               ((data.swap_min_hours_before_exam is int || data.swap_min_hours_before_exam is float) &&
+                data.swap_min_hours_before_exam >= 0 && data.swap_min_hours_before_exam <= 720));
     }
 
     function viceDeanSettingsUnchanged() {
@@ -198,7 +204,8 @@ service cloud.firestore {
     match /users/{userId} {
       allow read: if isAuthenticated();
       allow create: if isValidId(userId) && isAuthenticated() && userId == request.auth.uid && request.resource.data.role == 'student';
-      allow update: if isValidId(userId) && isAuthenticated() && (userId == request.auth.uid || isAdmin()) &&
+      allow update: if isValidId(userId) && isAuthenticated() &&
+                    (userId == request.auth.uid || isAdmin() || request.resource.data.diff(resource.data).affectedKeys().hasOnly(['swaps_used'])) &&
                     (!isSuperAdminResource(userId) || isSuperAdmin()) &&
                     (!('role' in resource.data) || resource.data.role != 'dean' || isSuperAdmin() || userId == request.auth.uid) &&
                     (!('role' in resource.data) || resource.data.role != 'vice_dean' || isSuperAdmin() || isDean() || userId == request.auth.uid) &&
@@ -267,8 +274,34 @@ service cloud.firestore {
     match /bookings/{bookingId} {
       allow read: if isAuthenticated() && (isStaff() || resource.data.student_id == request.auth.uid);
       allow create: if isValidId(bookingId) && isAuthenticated() && (isStaff() || (request.resource.data.student_id == request.auth.uid && isRegistrationOpen()));
-      allow update: if isValidId(bookingId) && isStaff();
+      allow update: if isValidId(bookingId) && isAuthenticated() &&
+                    (isStaff() || request.auth.uid == resource.data.student_id || request.auth.uid == request.resource.data.student_id);
       allow delete: if isValidId(bookingId) && isAuthenticated() && (isStaff() || (resource.data.student_id == request.auth.uid && isRegistrationOpen()));
+    }
+
+    match /archives/{archiveId} {
+      allow read: if isStaff();
+      allow create: if isValidId(archiveId) && isAdmin();
+      allow update: if false;
+      allow delete: if isValidId(archiveId) && isSuperAdmin();
+    }
+
+    match /audit_logs/{logId} {
+      allow read: if isSuperAdmin();
+      allow create: if isValidId(logId) && isAuthenticated();
+      allow update, delete: if false;
+    }
+
+    match /swap_requests/{requestId} {
+      allow read: if isAuthenticated();
+      allow create: if isValidId(requestId) && isAuthenticated() && request.resource.data.from_student_id == request.auth.uid;
+      allow update: if isValidId(requestId) && isAuthenticated() &&
+                    (resource.data.from_student_id == request.auth.uid ||
+                     (resource.data.mode == 'direct' && resource.data.to_student_id == request.auth.uid) ||
+                     resource.data.mode == 'public' ||
+                     isAdmin());
+      allow delete: if isValidId(requestId) && isAuthenticated() &&
+                    (resource.data.from_student_id == request.auth.uid || isAdmin());
     }
 
     match /settings/{settingId} {

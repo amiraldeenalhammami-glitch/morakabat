@@ -4,10 +4,12 @@ import { db } from '../firebase';
 import { useAuth } from '../contexts/AuthContext';
 import { AppSettings } from '../types';
 import { handleFirestoreError, OperationType } from '../utils/errorHandlers';
-import { Settings, Save, AlertCircle, CheckCircle, Loader2, Image as ImageIcon, Camera, Shield, ShieldCheck, Eye, EyeOff, Clock, RefreshCw, UserMinus, UserPlus, Lock, Unlock, Users, Award, Scale, Building2, ClipboardList, ChevronDown, Crown } from 'lucide-react';
+import { Settings, Save, AlertCircle, CheckCircle, Loader2, Image as ImageIcon, Camera, Shield, ShieldCheck, Eye, EyeOff, Clock, RefreshCw, UserMinus, UserPlus, Lock, Unlock, Users, Award, Scale, Building2, ClipboardList, ChevronDown, Crown, ArrowLeftRight, ShieldAlert } from 'lucide-react';
 import { uploadToCloudinary } from '../utils/cloudinary';
 import { collection, getDocs } from 'firebase/firestore';
 import { compileAndPublishSchedule } from '../utils/publicSchedule';
+import AdminAuditLogsSection from '../components/AdminAuditLogsSection';
+import { logAuditEvent } from '../utils/auditLogger';
 import {
   DEFAULT_EXAM_TZ_OFFSET_MINUTES,
   DEFAULT_OBSERVER_ROOM_MODE,
@@ -115,6 +117,8 @@ export default function AdminSettings() {
     faculty_rooms_per_supervisor: DEFAULT_FACULTY_ROOMS_PER_SUPERVISOR,
     faculty_weekly_balance_enabled: false,
     technical_weekly_balance_enabled: false,
+    swap_max_per_observer: 2,
+    swap_min_hours_before_exam: 12,
   });
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -162,6 +166,8 @@ export default function AdminSettings() {
           faculty_rooms_per_supervisor: data.faculty_rooms_per_supervisor ?? DEFAULT_FACULTY_ROOMS_PER_SUPERVISOR,
           faculty_weekly_balance_enabled: data.faculty_weekly_balance_enabled ?? false,
           technical_weekly_balance_enabled: data.technical_weekly_balance_enabled ?? false,
+          swap_max_per_observer: data.swap_max_per_observer ?? 2,
+          swap_min_hours_before_exam: data.swap_min_hours_before_exam ?? 12,
         });
       }
       setLoading(false);
@@ -395,6 +401,17 @@ export default function AdminSettings() {
     setSaving(true);
     setMessage(null);
     try {
+      const minSwapHours = settings.swap_min_hours_before_exam ?? 12;
+      const roomUnlockHours = settings.observer_room_unlock_hours ?? DEFAULT_OBSERVER_ROOM_UNLOCK_HOURS;
+      if (minSwapHours < roomUnlockHours) {
+        setMessage({
+          type: 'error',
+          text: `قيد تكامل أمني صارم: لا يمكن أن تكون أقل مهلة للمبادلة (${minSwapHours} ساعة) أقل من وقت كشف القاعات للمراقبين (${roomUnlockHours} ساعة). يجب أن تنتهي المبادلات قبل كشف القاعات.`,
+        });
+        setSaving(false);
+        return;
+      }
+
       const adminPayload: Record<string, any> = {
         registration_open: settings.registration_open,
         registration_start: settings.registration_start,
@@ -408,6 +425,8 @@ export default function AdminSettings() {
         observer_room_unlock_hours: settings.observer_room_unlock_hours ?? DEFAULT_OBSERVER_ROOM_UNLOCK_HOURS,
         observer_room_visibility_mode: settings.observer_room_visibility_mode ?? DEFAULT_OBSERVER_ROOM_MODE,
         exam_timezone_offset_minutes: settings.exam_timezone_offset_minutes ?? DEFAULT_EXAM_TZ_OFFSET_MINUTES,
+        swap_max_per_observer: settings.swap_max_per_observer ?? 2,
+        swap_min_hours_before_exam: settings.swap_min_hours_before_exam ?? 12,
       };
       if (!isTopLevel) {
         // Preserve officer settings inside regular admin tab for non-top-level roles
@@ -418,11 +437,22 @@ export default function AdminSettings() {
 
       await setDoc(doc(db, 'settings', 'global'), adminPayload, { merge: true });
 
+      await logAuditEvent(
+        {
+          uid: profile?.uid || '',
+          name: profile?.name || 'مشرف المراقبين',
+          role: profile?.role || 'admin',
+          email: profile?.email || '',
+        },
+        'swap_settings_change',
+        `تحديث إعدادات مبادلة الفترات: الحد الأقصى (${settings.swap_max_per_observer ?? 2})، أقل مهلة (${settings.swap_min_hours_before_exam ?? 12} ساعة)`
+      );
+
       if (!isTopLevel && (settings.show_public_schedule || settings.show_public_results)) {
         await compileAndPublishSchedule();
         setMessage({ type: 'success', text: 'تم حفظ الإعدادات ونشر وتحديث البيانات للعموم بنجاح!' });
       } else {
-        setMessage({ type: 'success', text: 'تم حفظ الإعدادات العامة بنجاح.' });
+        setMessage({ type: 'success', text: 'تم حفظ الإعدادات العامة وإعدادات المبادلة بنجاح.' });
       }
     } catch (err) {
       handleFirestoreError(err, OperationType.WRITE, 'settings/global');
@@ -1164,6 +1194,20 @@ export default function AdminSettings() {
               )}
             </AccordionSection>
           )}
+
+          {/* Accordion: Super Admin Exclusive Audit Logs */}
+          {isSuperAdmin && (
+            <AccordionSection
+              title="سجل التدقيق والمراقبة الأمنية (Audit Logs)"
+              subtitle="سجل محمي وغير قابل للتعديل يوثق جميع العمليات الحساسة في النظام (حصري للسوبر أدمن)"
+              icon={<ShieldAlert size={22} />}
+              iconBgClass="bg-red-50 text-red-600"
+              isOpen={Boolean(openAccordions.audit_logs)}
+              onToggle={() => toggleAccordion('audit_logs')}
+            >
+              <AdminAuditLogsSection />
+            </AccordionSection>
+          )}
         </div>
       )}
 
@@ -1645,6 +1689,82 @@ export default function AdminSettings() {
                 {syncingSecurity ? <Loader2 size={16} className="animate-spin" /> : <RefreshCw size={16} />}
                 <span>{syncingSecurity ? 'جاري التزامن...' : 'مزامنة وتأمين القاعات الآن'}</span>
               </button>
+            </div>
+
+            {/* Invigilation Slot Swap System Settings */}
+            <div className="bg-indigo-50/40 p-4 sm:p-5 rounded-3xl border border-indigo-100 space-y-4">
+              <div className="flex items-center gap-3">
+                <div className="p-2.5 bg-indigo-600 text-white rounded-xl shadow-xs">
+                  <ArrowLeftRight size={20} />
+                </div>
+                <div>
+                  <h3 className="text-sm sm:text-base font-bold text-slate-900">
+                    إعدادات مبادلة فترات المراقبة بين المراقبين
+                  </h3>
+                  <p className="text-xs text-slate-500">
+                    تحديد الحد الأقصى للمبادلات المسموحة لكل مراقب وأقل مهلة زمنية قبل الامتحان
+                  </p>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                <div>
+                  <label className="block text-xs sm:text-sm font-bold text-slate-700 mb-1.5">
+                    الحد الأقصى لعدد المبادلات المسموحة لكل مراقب
+                  </label>
+                  <div className="flex items-center gap-3">
+                    <input
+                      type="number"
+                      min="0"
+                      max="50"
+                      value={settings.swap_max_per_observer ?? 2}
+                      onChange={(e) => {
+                        const val = parseInt(e.target.value, 10);
+                        setSettings({
+                          ...settings,
+                          swap_max_per_observer: isNaN(val) ? 0 : Math.max(0, Math.min(50, val)),
+                        });
+                      }}
+                      className="w-full px-4 py-2.5 bg-white border border-slate-200 rounded-xl focus:ring-2 focus:ring-indigo-500 outline-none font-bold text-slate-900 text-sm"
+                    />
+                    <span className="text-slate-500 text-xs font-bold shrink-0">مبادلة</span>
+                  </div>
+                  <p className="text-[11px] text-slate-400 mt-1">الافتراضي: مبادلتان (2) في الدورة الامتحانية الواحدة.</p>
+                </div>
+
+                <div>
+                  <label className="block text-xs sm:text-sm font-bold text-slate-700 mb-1.5">
+                    أقل مهلة زمنية للمبادلة قبل بدء الامتحان (بالساعات)
+                  </label>
+                  <div className="flex items-center gap-3">
+                    <input
+                      type="number"
+                      min="1"
+                      max="720"
+                      value={settings.swap_min_hours_before_exam ?? 12}
+                      onChange={(e) => {
+                        const val = parseInt(e.target.value, 10);
+                        const safeVal = isNaN(val) ? 1 : Math.max(1, Math.min(720, val));
+                        setSettings({
+                          ...settings,
+                          swap_min_hours_before_exam: safeVal,
+                        });
+                      }}
+                      className="w-full px-4 py-2.5 bg-white border border-slate-200 rounded-xl focus:ring-2 focus:ring-indigo-500 outline-none font-bold text-slate-900 text-sm"
+                    />
+                    <span className="text-slate-500 text-xs font-bold shrink-0">ساعة</span>
+                  </div>
+                  <p className="text-[11px] text-slate-400 mt-1">الافتراضي: 12 ساعة قبل موعد بدء المادة.</p>
+                </div>
+              </div>
+
+              {/* Integrity Warning Note */}
+              <div className="bg-amber-50 border border-amber-200 rounded-xl p-3 text-xs flex items-start gap-2.5 text-amber-900">
+                <AlertCircle size={16} className="text-amber-600 shrink-0 mt-0.5" />
+                <div className="leading-relaxed">
+                  <strong>قيد التكامل الأمني الصارم:</strong> يجب أن تكون مهلة المبادلة ({settings.swap_min_hours_before_exam ?? 12} ساعة) أكبر من أو تساوي وقت إعلان القاعات للمراقبين ({settings.observer_room_unlock_hours ?? 2} ساعة)، وذلك لمنع أي مبادلة بعد تسريب وتوزيع القاعات.
+                </div>
+              </div>
             </div>
           </div>
 

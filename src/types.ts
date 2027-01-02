@@ -51,6 +51,8 @@ export interface UserProfile {
   observer_type?: ObserverType;
   observer_rank?: ObserverRank | string;
   email_verified?: boolean;
+  swaps_used?: number;
+  swap_code?: string;
 }
 
 export interface RoomRange {
@@ -153,6 +155,9 @@ export interface Booking {
   createdAt?: string;
   observer_type?: ObserverType;
   observer_rank?: ObserverRank | string;
+  is_swapped?: boolean;
+  swapped_with?: string;
+  swapped_at?: any;
 }
 
 export interface AppSettings {
@@ -180,6 +185,10 @@ export interface AppSettings {
   observer_room_visibility_mode?: ObserverRoomVisibilityMode;
   exam_timezone_offset_minutes?: number;
 
+  // Swap settings
+  swap_max_per_observer?: number;
+  swap_min_hours_before_exam?: number;
+
   // Vice Dean for Administrative Affairs settings (also accessible to Super Admin)
   rank_required_hours?: Record<string, number>;
   faculty_rooms_per_supervisor?: number;
@@ -203,4 +212,85 @@ export interface GroupNote {
   admin_name: string;
   admin_id: string;
   timestamp: any;
+}
+
+export interface SwapOffer {
+  id: string;
+  offered_by_id: string;
+  offered_by_name: string;
+  offered_booking_id: string;
+  offered_slot_id: string;
+  offered_slot_name: string;
+  offered_slot_date: string;
+  offered_slot_start: string;
+  offered_slot_end: string;
+  offered_slot_duration: number;
+  created_at: any;
+  status: 'pending' | 'accepted' | 'rejected' | 'cancelled';
+}
+
+export interface SwapRequest {
+  id: string;
+  mode: 'public' | 'direct';
+  from_student_id: string;
+  from_student_name: string;
+  from_observer_type?: ObserverType;
+  from_canonical_type?: CanonicalObserverType;
+  from_booking_id: string;
+  from_slot_id: string;
+  from_slot_name: string;
+  from_slot_date: string;
+  from_slot_start: string;
+  from_slot_end: string;
+  from_slot_duration: number;
+  to_student_id?: string;
+  to_student_name?: string;
+  to_swap_code?: string;
+  status: 'pending' | 'accepted' | 'cancelled' | 'rejected';
+  offers?: SwapOffer[];
+  accepted_offer_id?: string;
+  created_at: any;
+  updated_at?: any;
+}
+
+export interface ArchiveCycle {
+  id: string;
+  cycle_title: string;
+  start_date?: string;
+  end_date?: string;
+  archived_at: any;
+  archived_by_uid: string;
+  archived_by_name: string;
+  archived_by_email: string;
+  slots_count: number;
+  bookings_count: number;
+  observers_count: number;
+  total_hours: number;
+  slots_snapshot: ExamSlot[];
+  bookings_snapshot: Booking[];
+  students_snapshot: UserProfile[];
+  settings_snapshot?: Partial<AppSettings>;
+}
+
+export interface AuditLogEntry {
+  id?: string;
+  timestamp: any;
+  actor_uid: string;
+  actor_name: string;
+  actor_email?: string;
+  actor_role: string;
+  action_type:
+    | 'role_change'
+    | 'rank_hours_change'
+    | 'delete_booking'
+    | 'delete_slot'
+    | 'delete_student'
+    | 'security_password_change'
+    | 'swap_settings_change'
+    | 'reset_program'
+    | 'delete_archive'
+    | 'slot_swap'
+    | 'system_maintenance';
+  summary: string;
+  details?: Record<string, any>;
 }

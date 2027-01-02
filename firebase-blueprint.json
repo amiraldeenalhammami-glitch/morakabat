@@ -125,6 +125,47 @@
         "timestamp": { "type": "string", "format": "date-time", "description": "Time the note was sent" }
       },
       "required": ["content", "admin_name", "admin_id", "timestamp"]
+    },
+    "archives": {
+      "title": "Archive Cycle",
+      "description": "Archived snapshot of an exam cycle before reset",
+      "type": "object",
+      "properties": {
+        "cycle_title": { "type": "string", "description": "Title of the exam cycle" },
+        "archived_at": { "type": "string", "format": "date-time", "description": "Timestamp of archiving" },
+        "archived_by_uid": { "type": "string", "description": "UID of user who initiated reset" },
+        "slots_count": { "type": "integer", "description": "Number of archived slots" },
+        "bookings_count": { "type": "integer", "description": "Number of archived bookings" }
+      },
+      "required": ["cycle_title", "archived_at", "archived_by_uid"]
+    },
+    "audit_logs": {
+      "title": "Audit Log Entry",
+      "description": "Immutable security log of sensitive system operations",
+      "type": "object",
+      "properties": {
+        "timestamp": { "type": "string", "format": "date-time", "description": "Log entry timestamp" },
+        "actor_uid": { "type": "string", "description": "UID of user who performed the action" },
+        "actor_name": { "type": "string", "description": "Name of actor" },
+        "actor_role": { "type": "string", "description": "Role of actor" },
+        "action_type": { "type": "string", "description": "Type of action performed" },
+        "summary": { "type": "string", "description": "Arabic readable summary of the event" }
+      },
+      "required": ["timestamp", "actor_uid", "actor_role", "action_type", "summary"]
+    },
+    "swap_requests": {
+      "title": "Swap Request",
+      "description": "Observer slot swap request (public marketplace or direct code exchange)",
+      "type": "object",
+      "properties": {
+        "mode": { "type": "string", "enum": ["public", "direct"], "description": "Swap mode" },
+        "from_student_id": { "type": "string", "description": "UID of proposing observer" },
+        "from_booking_id": { "type": "string", "description": "Booking ID offered for swap" },
+        "from_slot_id": { "type": "string", "description": "Slot ID offered" },
+        "status": { "type": "string", "enum": ["pending", "accepted", "cancelled", "rejected"], "description": "Request status" },
+        "created_at": { "type": "string", "format": "date-time", "description": "Creation timestamp" }
+      },
+      "required": ["mode", "from_student_id", "from_booking_id", "from_slot_id", "status"]
     }
   },
   "firestore": {
@@ -135,6 +176,9 @@
     "/slot_stats/{slotId}": { "schema": "slot_stats", "description": "Public numeric booking count per slot" },
     "/bookings/{bookingId}": { "schema": "bookings", "description": "Slot bookings (owner/staff only)" },
     "/settings/global": { "schema": "settings", "description": "Global settings" },
-    "/group_notes/{noteId}": { "schema": "group_notes", "description": "Group broadcast notes" }
+    "/group_notes/{noteId}": { "schema": "group_notes", "description": "Group broadcast notes" },
+    "/archives/{archiveId}": { "schema": "archives", "description": "Archived exam cycle snapshots" },
+    "/audit_logs/{logId}": { "schema": "audit_logs", "description": "Super admin exclusive immutable audit logs" },
+    "/swap_requests/{requestId}": { "schema": "swap_requests", "description": "Observer slot swap requests" }
   }
 }

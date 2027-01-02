@@ -21,6 +21,8 @@ import AdminSlots from './pages/AdminSlots';
 import AdminStudents from './pages/AdminStudents';
 import AdminSettings from './pages/AdminSettings';
 import AdminPreview from './pages/AdminPreview';
+import AdminAttendanceSheets from './pages/AdminAttendanceSheets';
+import AdminArchives from './pages/AdminArchives';
 import PublicLanding from './pages/PublicLanding';
 import OfficerDashboard from './pages/OfficerDashboard';
 
@@ -99,10 +101,24 @@ export default function App() {
               </Layout>
             </ProtectedRoute>
           } />
+          <Route path="/admin/attendance-sheets" element={
+            <ProtectedRoute adminOnly>
+              <Layout>
+                <AdminAttendanceSheets />
+              </Layout>
+            </ProtectedRoute>
+          } />
           <Route path="/admin/students" element={
             <ProtectedRoute adminOnly>
               <Layout>
                 <AdminStudents />
+              </Layout>
+            </ProtectedRoute>
+          } />
+          <Route path="/admin/archives" element={
+            <ProtectedRoute adminOnly>
+              <Layout>
+                <AdminArchives />
               </Layout>
             </ProtectedRoute>
           } />

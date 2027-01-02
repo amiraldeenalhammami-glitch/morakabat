@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { useAuth } from '../contexts/AuthContext';
-import { User, Mail, Phone, IdCard, Building, Clock, Shield, Edit2, Save, X, Loader2, Camera, Image as ImageIcon, CheckCircle2, MessageSquare, XCircle, Lock, AlertCircle } from 'lucide-react';
+import { User, Mail, Phone, IdCard, Building, Clock, Shield, Edit2, Save, X, Loader2, Camera, Image as ImageIcon, CheckCircle2, MessageSquare, XCircle, Lock, AlertCircle, ArrowLeftRight, Copy, Check } from 'lucide-react';
 import { doc, updateDoc, getDoc, onSnapshot } from 'firebase/firestore';
 import { db } from '../firebase';
 import { AppSettings } from '../types';
@@ -12,6 +12,7 @@ import {
   getRequiredHoursSource,
   getRoleDisplayLabel,
 } from '../utils/observerRanks';
+import { generateSwapCode, getRemainingSwaps } from '../utils/swapUtils';
 
 export default function ProfilePage() {
   const { profile, user, isAdmin, isSuperAdmin } = useAuth();
@@ -57,6 +58,15 @@ export default function ProfilePage() {
 
     return () => unsubscribeSettings();
   }, []);
+
+  const [copiedCode, setCopiedCode] = useState(false);
+  const swapCode = profile?.swap_code || generateSwapCode(profile?.uid || '');
+
+  useEffect(() => {
+    if (user && profile && !profile.swap_code) {
+      updateDoc(doc(db, 'users', user.uid), { swap_code: swapCode }).catch(() => {});
+    }
+  }, [user?.uid, profile?.swap_code, swapCode]);
 
   if (!profile || !user) return null;
 
@@ -107,6 +117,12 @@ export default function ProfilePage() {
         ? formatObserverTypeWithRank(profile.observer_type, profile.observer_rank)
         : roleLabel,
       icon: Shield,
+      readonly: true,
+    },
+    {
+      label: 'رصيد المبادلات المتبقي',
+      value: `${getRemainingSwaps(profile, globalSettings)} من أصل ${globalSettings?.swap_max_per_observer ?? 2} مبادلة`,
+      icon: ArrowLeftRight,
       readonly: true,
     },
   ];
